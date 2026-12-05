@@ -43,7 +43,7 @@ nonisolated enum EnhancedFrameRawGroupCodec {
                 let baseAddress = planeIndex.map { CVPixelBufferGetBaseAddressOfPlane(buffer, $0) } ?? CVPixelBufferGetBaseAddress(buffer)
                 let bytesPerRow = planeIndex.map { CVPixelBufferGetBytesPerRowOfPlane(buffer, $0) } ?? CVPixelBufferGetBytesPerRow(buffer)
                 let height = planeIndex.map { CVPixelBufferGetHeightOfPlane(buffer, $0) } ?? CVPixelBufferGetHeight(buffer)
-                guard let baseAddress, bytesPerRow > 0, height > 0 else {
+                guard baseAddress != nil, bytesPerRow > 0, height > 0 else {
                     throw EnhancedFrameDiskCacheError.invalidFrameData
                 }
                 let (byteCount, byteCountOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
@@ -125,9 +125,10 @@ nonisolated enum EnhancedFrameRawGroupCodec {
             totalCount: header.frames.count,
             maximumFrameCount: maximumFrameCount
         )
+        var selectedIndexOffset = 0
         var payloadOffset = headerEnd
         var frames: [VTFrame] = []
-        frames.reserveCapacity(selectedIndices.count)
+        frames.reserveCapacity(selectedIndices?.count ?? header.frames.count)
         for (frameIndex, frameHeader) in header.frames.enumerated() {
             let framePayloadOffset = payloadOffset
             let framePayloadByteCount = frameHeader.planes.reduce(0) { $0 + $1.byteCount }
@@ -135,7 +136,13 @@ nonisolated enum EnhancedFrameRawGroupCodec {
             guard payloadOffset <= data.count else {
                 throw EnhancedFrameDiskCacheError.invalidFrameData
             }
-            guard selectedIndices.contains(frameIndex) else { continue }
+            if let selectedIndices {
+                guard selectedIndexOffset < selectedIndices.count,
+                      selectedIndices[selectedIndexOffset] == frameIndex else {
+                    continue
+                }
+                selectedIndexOffset += 1
+            }
             let attributes: [CFString: Any] = [
                 kCVPixelBufferWidthKey: frameHeader.width,
                 kCVPixelBufferHeightKey: frameHeader.height,
@@ -185,15 +192,15 @@ nonisolated enum EnhancedFrameRawGroupCodec {
         return frames
     }
 
-    private static func selectedFrameIndices(totalCount: Int, maximumFrameCount: Int?) -> Set<Int> {
+    private static func selectedFrameIndices(totalCount: Int, maximumFrameCount: Int?) -> [Int]? {
         guard let maximumFrameCount,
               maximumFrameCount > 0,
               maximumFrameCount < totalCount else {
-            return Set(0..<totalCount)
+            return nil
         }
-        return Set((0..<maximumFrameCount).map { index in
+        return (0..<maximumFrameCount).map { index in
             (2 * index + 1) * totalCount / (2 * maximumFrameCount)
-        })
+        }
     }
 
     private static func encodedAttachments(for buffer: CVPixelBuffer) -> Data? {
