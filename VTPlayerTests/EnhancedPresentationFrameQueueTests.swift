@@ -263,16 +263,60 @@ final class EnhancedPresentationFrameQueueTests: XCTestCase {
     }
 
     func testReaderControlPreservesExactPresentationTimeAcrossSeeks() {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 4, generation: 4)
         let control = EnhancedPresentationReaderControl(
             startTime: CMTime(value: 59_940, timescale: 10_000),
-            generation: 4
+            generation: 4,
+            queue: queue
         )
         XCTAssertEqual(control.request().presentationTime, CMTime(value: 59_940, timescale: 10_000))
         XCTAssertEqual(control.request().generation, 4)
+        XCTAssertEqual(control.request().revision, 0)
 
         control.requestSeek(to: CMTime(value: 1001, timescale: 60_000))
         XCTAssertEqual(control.request().presentationTime, CMTime(value: 1001, timescale: 60_000))
         XCTAssertEqual(control.request().generation, 5)
+        XCTAssertEqual(control.request().revision, 1)
+        XCTAssertEqual(control.request().queueEpoch, queue.currentEpoch())
+    }
+
+    func testReaderControlSeekResetsQueueAndWakesAllWaiters() async throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 1, generation: 1)
+        let control = EnhancedPresentationReaderControl(startTime: .zero, generation: 1, queue: queue)
+        let frame = try makeFrame(time: .zero, interpolated: false)
+        XCTAssertEqual(queue.enqueue(frame, generation: 1), .enqueued)
+        let oldRequest = control.request()
+        let firstWaiter = Task { try await control.waitForChange(afterRevision: oldRequest.revision) }
+        let secondWaiter = Task { try await control.waitForChange(afterRevision: oldRequest.revision) }
+        await waitForReaderControlWaiters(2, on: control)
+
+        control.requestSeek(to: CMTime(value: 120, timescale: 60))
+
+        let firstRequest = try await firstWaiter.value
+        let secondRequest = try await secondWaiter.value
+        XCTAssertEqual(firstRequest.revision, 1)
+        XCTAssertEqual(secondRequest.revision, 1)
+        XCTAssertEqual(firstRequest.presentationTime, CMTime(value: 120, timescale: 60))
+        XCTAssertNotEqual(firstRequest.queueEpoch, oldRequest.queueEpoch)
+        XCTAssertEqual(queue.snapshot().frameCount, 0)
+        XCTAssertEqual(queue.enqueue(frame, generation: 1, epoch: oldRequest.queueEpoch), .rejected)
+    }
+
+    func testReaderControlWaitCanBeCancelledWithoutAnotherSeek() async throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 1, generation: 1)
+        let control = EnhancedPresentationReaderControl(startTime: .zero, generation: 1, queue: queue)
+        let revision = control.request().revision
+        let waiter = Task { try await control.waitForChange(afterRevision: revision) }
+        await waitForReaderControlWaiters(1, on: control)
+
+        waiter.cancel()
+
+        do {
+            _ = try await waiter.value
+            XCTFail("A cancelled reader-control wait should throw CancellationError.")
+        } catch is CancellationError {
+            XCTAssertEqual(control.pendingWaiterCountForTesting(), 0)
+        }
     }
 
     func testEnqueueResultDistinguishesBackpressureFromRejectedFrames() throws {
@@ -593,5 +637,16 @@ final class EnhancedPresentationFrameQueueTests: XCTestCase {
             await Task.yield()
         }
         XCTFail("Expected \(count) capacity waiter(s) to register.")
+    }
+
+    private func waitForReaderControlWaiters(
+        _ count: Int,
+        on control: EnhancedPresentationReaderControl
+    ) async {
+        for _ in 0..<1_000 {
+            if control.pendingWaiterCountForTesting() == count { return }
+            await Task.yield()
+        }
+        XCTFail("Expected \(count) reader-control waiter(s) to register.")
     }
 }

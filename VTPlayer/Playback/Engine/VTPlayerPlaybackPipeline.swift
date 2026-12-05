@@ -685,14 +685,15 @@ extension VTPlayerViewModel {
                     initialPrerollFrameCount * 4,
                     presentationReserveTarget
                 )
-                let readerControl = EnhancedPresentationReaderControl(
-                    startTime: self.lastRenderedPTS,
-                    generation: 1
-                )
                 let presentationQueue = EnhancedPresentationFrameQueue(
                     capacityBytes: frameCacheMemoryBudget,
                     capacityFrames: maximumPresentationReserveFrames,
                     generation: 1
+                )
+                let readerControl = EnhancedPresentationReaderControl(
+                    startTime: self.lastRenderedPTS,
+                    generation: 1,
+                    queue: presentationQueue
                 )
                 self.fullCacheReaderControl = readerControl
                 self.fullCachePresentationQueue = presentationQueue
@@ -704,42 +705,54 @@ extension VTPlayerViewModel {
                 )
 
                 let readerTask = Task.detached(priority: .userInitiated) {
-                    var handledGeneration: UInt64 = 0
+                    var handledRevision: UInt64?
 
                     while !Task.isCancelled {
                         let request = readerControl.request()
-                        guard request.generation != handledGeneration else {
-                            try? await Task.sleep(nanoseconds: 8_000_000)
+                        guard handledRevision != request.revision else {
+                            _ = try? await readerControl.waitForChange(afterRevision: request.revision)
                             continue
                         }
-                        handledGeneration = request.generation
-                        presentationQueue.reset(generation: handledGeneration)
-                        let queueEpoch = presentationQueue.currentEpoch()
+                        handledRevision = request.revision
+                        let requestRevision = request.revision
+                        let handledGeneration = request.generation
+                        let queueEpoch = request.queueEpoch
                         let startTime = request.presentationTime
-                        guard let chunkIndices = try? await diskCache.encodedChunkIndices(
+                        let chunkIndicesResult = try? await diskCache.encodedChunkIndices(
                             atOrAfter: startTime,
                             for: preparedFrameCacheKey
-                        ), !chunkIndices.isEmpty else {
+                        )
+                        guard !Task.isCancelled else { break }
+                        guard readerControl.request().revision == requestRevision else { continue }
+                        guard let chunkIndices = chunkIndicesResult, !chunkIndices.isEmpty else {
                             try? await diskCache.invalidateCache(for: preparedFrameCacheKey)
-                            await MainActor.run { [weak self] in
-                                guard let self, self.playbackGeneration == gen else { return }
+                            guard !Task.isCancelled,
+                                  readerControl.request().revision == requestRevision else { continue }
+                            let didFallback = await MainActor.run { [weak self] in
+                                guard let self,
+                                      self.playbackGeneration == gen,
+                                      self.fullCacheReaderControl === readerControl,
+                                      readerControl.request().revision == requestRevision else { return false }
                                 self.srInitializationError = "The enhanced video cache has no readable chunks."
                                 self.preparedEnhancedFrameCacheKey = nil
                                 self.preparedEnhancedFrameCacheMode = nil
                                 self.enhancedCacheCoveragePercent = 0
                                 self.restoreNativePresentationAfterPipelineFailure(stage: .preparation)
+                                return true
                             }
-                            return
+                            if didFallback { return }
+                            continue
                         }
                         var chunkOffset = 0
                         var decodeFailed = false
                         while !Task.isCancelled {
-                            guard readerControl.request().generation == handledGeneration else { break }
+                            guard readerControl.request().revision == requestRevision else { break }
                             guard chunkIndices.indices.contains(chunkOffset) else { break }
 
                             let chunkIndex = chunkIndices[chunkOffset]
                             let signpost = MacPresentationSignposts.begin("FullCacheAdmission")
                             let chunkGeneration = handledGeneration
+                            let chunkRevision = requestRevision
                             let sourceGroupCount: Int?
                             do {
                                 sourceGroupCount = try await diskCache.readEncodedChunkStreaming(
@@ -747,7 +760,7 @@ extension VTPlayerViewModel {
                                     for: preparedFrameCacheKey
                                 ) { frame in
                                     while !Task.isCancelled {
-                                        guard readerControl.request().generation == chunkGeneration else {
+                                        guard readerControl.request().revision == chunkRevision else {
                                             throw CancellationError()
                                         }
                                         guard CMTimeCompare(
@@ -768,7 +781,8 @@ extension VTPlayerViewModel {
                                             ) {
                                                 Task { @MainActor in
                                                     guard self.playbackGeneration == gen,
-                                                          self.fullCacheReaderControl === readerControl else {
+                                                          self.fullCacheReaderControl === readerControl,
+                                                          readerControl.request().revision == chunkRevision else {
                                                         return
                                                     }
                                                     NSLog(
@@ -803,7 +817,7 @@ extension VTPlayerViewModel {
                             }
                             MacPresentationSignposts.end("FullCacheAdmission", identifier: signpost)
                             guard !Task.isCancelled,
-                                  readerControl.request().generation == handledGeneration else { break }
+                                  readerControl.request().revision == requestRevision else { break }
                             guard let sourceGroupCount else {
                                 decodeFailed = true
                                 break
@@ -815,17 +829,21 @@ extension VTPlayerViewModel {
                             chunkOffset += 1
                         }
                         if decodeFailed,
-                           readerControl.request().generation == handledGeneration,
+                           readerControl.request().revision == requestRevision,
                            !Task.isCancelled {
-                            await MainActor.run { [weak self] in
-                                guard let self, self.playbackGeneration == gen else { return }
+                            let didFallback = await MainActor.run { [weak self] in
+                                guard let self,
+                                      self.playbackGeneration == gen,
+                                      self.fullCacheReaderControl === readerControl,
+                                      readerControl.request().revision == requestRevision else { return false }
                                 self.srInitializationError = "An enhanced cache chunk failed integrity or decode validation."
                                 self.preparedEnhancedFrameCacheKey = nil
                                 self.preparedEnhancedFrameCacheMode = nil
                                 self.enhancedCacheCoveragePercent = 0
                                 self.restoreNativePresentationAfterPipelineFailure(stage: .preparation)
+                                return true
                             }
-                            return
+                            if didFallback { return }
                         }
                     }
                 }
@@ -877,38 +895,43 @@ extension VTPlayerViewModel {
                     initialPrerollFrameCount * 4,
                     presentationReserveTarget
                 )
-                let readerControl = EnhancedPresentationReaderControl(
-                    startTime: self.lastPulledTime,
-                    generation: 1
-                )
                 let presentationQueue = EnhancedPresentationFrameQueue(
                     capacityBytes: frameCacheMemoryBudget,
                     capacityFrames: maximumPresentationReserveFrames,
                     generation: 1
+                )
+                let readerControl = EnhancedPresentationReaderControl(
+                    startTime: self.lastPulledTime,
+                    generation: 1,
+                    queue: presentationQueue
                 )
                 self.fullCacheReaderControl = readerControl
                 self.fullCachePresentationQueue = presentationQueue
                 let prerollFrameCount = initialPrerollFrameCount
 
                 let readerTask = Task.detached(priority: .userInitiated) {
-                    var handledGeneration: UInt64 = 0
-                    var notifiedPrerollGeneration: UInt64?
+                    var handledRevision: UInt64?
+                    var notifiedPrerollRevision: UInt64?
 
                     while !Task.isCancelled {
                         let request = readerControl.request()
-                        guard request.generation != handledGeneration else {
-                            try? await Task.sleep(nanoseconds: 8_000_000)
+                        guard handledRevision != request.revision else {
+                            _ = try? await readerControl.waitForChange(afterRevision: request.revision)
                             continue
                         }
-                        handledGeneration = request.generation
-                        notifiedPrerollGeneration = nil
-                        presentationQueue.reset(generation: handledGeneration)
-                        var queueEpoch = presentationQueue.currentEpoch()
+                        handledRevision = request.revision
+                        notifiedPrerollRevision = nil
+                        let requestRevision = request.revision
+                        let handledGeneration = request.generation
+                        let queueEpoch = request.queueEpoch
                         let startTime = request.presentationTime
-                        guard var groupIndex = try? await diskCache.groupIndex(
+                        let groupIndexResult = try? await diskCache.groupIndex(
                             atOrAfter: startTime,
                             for: preparedFrameCacheKey
-                        ) else {
+                        )
+                        guard !Task.isCancelled else { break }
+                        guard readerControl.request().revision == requestRevision else { continue }
+                        guard var groupIndex = groupIndexResult else {
                             return
                         }
                         var readTasks: [Int: Task<[VTFrame]?, Never>] = [:]
@@ -945,14 +968,14 @@ extension VTPlayerViewModel {
 
                         while !Task.isCancelled {
                             let latestRequest = readerControl.request()
-                            guard latestRequest.generation == handledGeneration else { break }
+                            guard latestRequest.revision == requestRevision else { break }
 
                             guard let readTask = readTasks.removeValue(forKey: groupIndex) else {
                                 break
                             }
                             let frames = await readTask.value
                             guard !Task.isCancelled,
-                                  readerControl.request().generation == handledGeneration,
+                                  readerControl.request().revision == requestRevision,
                                   let frames else {
                                 break
                             }
@@ -981,22 +1004,11 @@ extension VTPlayerViewModel {
                                         break
                                     }
                                     if !hasCapacity {
-                                        guard !Task.isCancelled,
-                                              readerControl.request().generation == handledGeneration else {
-                                            break
-                                        }
-                                        queueEpoch = presentationQueue.currentEpoch()
+                                        break
                                     }
                                     continue
                                 case .rejected:
-                                    guard !Task.isCancelled,
-                                          readerControl.request().generation == handledGeneration else {
-                                        break
-                                    }
-                                    let currentEpoch = presentationQueue.currentEpoch()
-                                    guard currentEpoch != queueEpoch else { break }
-                                    queueEpoch = currentEpoch
-                                    continue
+                                    break
                                 }
                                 break
                             }
@@ -1007,16 +1019,18 @@ extension VTPlayerViewModel {
                             )
                             #endif
                             guard admitted else { break }
+                            guard readerControl.request().revision == requestRevision else { break }
                             presentationQueue.recordCacheHitGroup(
                                 generation: handledGeneration,
                                 sampledOutFrames: max(0, fiLevel - frames.count)
                             )
-                            if notifiedPrerollGeneration != handledGeneration,
+                            if notifiedPrerollRevision != requestRevision,
                                presentationQueue.snapshot().frameCount >= prerollFrameCount {
-                                notifiedPrerollGeneration = handledGeneration
+                                notifiedPrerollRevision = requestRevision
                                 Task { @MainActor in
                                     guard self.playbackGeneration == gen,
-                                          self.fullCacheReaderControl === readerControl else {
+                                          self.fullCacheReaderControl === readerControl,
+                                          readerControl.request().revision == requestRevision else {
                                         return
                                     }
                                     resumeAfterFramePrerollIfReady()

@@ -739,11 +739,6 @@ final class VTPlayerViewModel {
         processedFrameCache.removeAll(keepingCapacity: true)
         processedFrameCacheStart = 0
         processedFrameCacheByteUsage = 0
-        #if os(macOS)
-        if let control = fullCacheReaderControl {
-            fullCachePresentationQueue?.reset(generation: control.request().generation)
-        }
-        #endif
     }
 
     func publishCurrentTime(_ seconds: Double, immediately: Bool = false) {
@@ -865,9 +860,8 @@ final class VTPlayerViewModel {
     var lastPulledTime: CMTime = .zero {
         didSet {
             #if os(macOS)
-            fullCacheReaderControl?.requestSeek(to: lastPulledTime)
             if let control = fullCacheReaderControl {
-                fullCachePresentationQueue?.reset(generation: control.request().generation)
+                control.requestSeek(to: lastPulledTime)
             } else {
                 fullCachePresentationQueue?.reset(generation: playbackGeneration)
             }

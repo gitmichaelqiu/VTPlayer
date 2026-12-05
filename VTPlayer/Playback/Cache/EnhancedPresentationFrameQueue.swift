@@ -403,28 +403,83 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
 nonisolated final class EnhancedPresentationReaderControl: @unchecked Sendable {
     nonisolated struct Request: Sendable {
         var generation: UInt64
+        var revision: UInt64
         var presentationTime: CMTime
+        var queueEpoch: UInt64
     }
 
-    private let state: Mutex<Request>
+    nonisolated private struct Waiter: @unchecked Sendable {
+        let continuation: CheckedContinuation<Request, any Error>
+    }
 
-    init(startTime: CMTime, generation: UInt64) {
-        self.state = Mutex(Request(
+    nonisolated private struct State: @unchecked Sendable {
+        var request: Request
+        var waiters: [UUID: Waiter] = [:]
+    }
+
+    private let queue: EnhancedPresentationFrameQueue
+    private let state: Mutex<State>
+
+    init(startTime: CMTime, generation: UInt64, queue: EnhancedPresentationFrameQueue) {
+        self.queue = queue
+        self.state = Mutex(State(request: Request(
             generation: generation,
-            presentationTime: Self.normalizedPresentationTime(startTime)
-        ))
+            revision: 0,
+            presentationTime: Self.normalizedPresentationTime(startTime),
+            queueEpoch: queue.currentEpoch()
+        )))
     }
 
     func requestSeek(to time: CMTime) {
         let presentationTime = Self.normalizedPresentationTime(time)
-        state.withLock { request in
+        let (request, waiters) = state.withLock { state -> (Request, [Waiter]) in
+            var request = state.request
             request.generation &+= 1
+            request.revision &+= 1
             request.presentationTime = presentationTime
+            queue.reset(generation: request.generation)
+            request.queueEpoch = queue.currentEpoch()
+            state.request = request
+            let waiters = Array(state.waiters.values)
+            state.waiters.removeAll()
+            return (request, waiters)
+        }
+        for waiter in waiters {
+            waiter.continuation.resume(returning: request)
         }
     }
 
     func request() -> Request {
-        state.withLock { $0 }
+        state.withLock { $0.request }
+    }
+
+    func waitForChange(afterRevision revision: UInt64) async throws -> Request {
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Request, any Error>) in
+                let immediateResult = state.withLock { state -> Result<Request, any Error>? in
+                    if Task.isCancelled {
+                        return .failure(CancellationError())
+                    }
+                    guard state.request.revision == revision else {
+                        return .success(state.request)
+                    }
+                    state.waiters[waiterID] = Waiter(continuation: continuation)
+                    return nil
+                }
+                if let immediateResult {
+                    continuation.resume(with: immediateResult)
+                }
+            }
+        } onCancel: {
+            let waiter = self.state.withLock { $0.waiters.removeValue(forKey: waiterID) }
+            waiter?.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    func pendingWaiterCountForTesting() -> Int {
+        state.withLock { $0.waiters.count }
     }
 
     private static func normalizedPresentationTime(_ time: CMTime) -> CMTime {
