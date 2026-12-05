@@ -1,15 +1,17 @@
 # Playback metrics
 
-Launch a Debug build with its output redirected. Open a video, select enhancements, and begin playback:
+Launch the Debug app through Launch Services so macOS creates its window, then capture the app's unified logs and process usage. Use a video whose dimensions support the forced 2× SR mode (640×360 on the current test Mac), and start playback after cache preparation finishes:
 
 ```sh
-/path/to/VTPlayer.app/Contents/MacOS/VTPlayer > /tmp/vtplayer-playback.log 2>&1 &
-VTPLAYER_PID=$!
-python3 script/playback_metrics.py --pid "$VTPLAYER_PID" --log-file /tmp/vtplayer-playback.log \
-  --seconds 30 --label '4K 30 fps, HDR' > /tmp/vtplayer-baseline.json
+APP_BUNDLE=/path/to/VTPlayer.app
+VIDEO_PATH=/path/to/640x360-video.mp4
+/usr/bin/open -n -a "$APP_BUNDLE" "$VIDEO_PATH" --args --vtplayer-fi2-sr2
+VTPLAYER_PID=$(/usr/bin/pgrep -n -x VTPlayer)
+python3 script/playback_metrics.py --pid "$VTPLAYER_PID" \
+  --seconds 30 --label '640x360, 2x SR, 2x FI' > /tmp/vtplayer-baseline.json
 ```
 
-Capture the same scene and settings after a change, adding `--compare /tmp/vtplayer-baseline.json`. JSON contains raw diagnostic records, one-second process samples, min/median/p95/max, differences from the reference, and validity checks. Repeat runs and compare equivalent scenes, window sizes, cache state, power, and display configuration. The script does not change the playback settings or seek automatically.
+The diagnostic launch argument overrides per-video SR/FI settings for that run and skips writes to playback settings, progress, bookmarks, and recent-video history. Capture the same scene and settings after a change, adding `--compare /tmp/vtplayer-baseline.json`. JSON contains raw diagnostic records, one-second process samples, min/median/p95/max, differences from the reference, and validity checks. Repeat runs and compare equivalent scenes, window sizes, cache state, power, and display configuration. The script does not change playback settings or seek automatically.
 
 The playback clock offset compares the enhanced audio transport time to the most recently submitted video frame. It is not a measurement of speaker output, the visible drawable, or lip sync. A missing audio clock is excluded, rather than treated as zero. Actual presentation rate and interval statistics can be zero when presentation callbacks are unavailable. Screen display-link callbacks are not a direct physical refresh measurement. CPU is percent of one core, RSS omits some GPU allocation, and reported cache size is in-memory frame cache rather than disk usage. The capture cannot prove visual correctness or audio sync by itself.
 

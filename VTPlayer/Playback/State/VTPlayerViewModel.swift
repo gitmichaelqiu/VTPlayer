@@ -468,6 +468,9 @@ final class VTPlayerViewModel {
     #endif
 
     private func clearSavedProgress() {
+        #if os(macOS)
+        guard !isDiagnosticPlaybackRunEnabled else { return }
+        #endif
         guard let url = videoURL else { return }
         UserDefaults.standard.removeObject(forKey: Self.videoProgressKey(for: url))
         UserDefaults.standard.removeObject(forKey: "VTPlaybackProgress_\(url.lastPathComponent)")
@@ -1053,11 +1056,11 @@ final class VTPlayerViewModel {
         self.renderer = VTMetalRenderer(frame: .zero, device: nil)
         #if os(macOS)
         Self.activeInstance = self
-        // Allows a reproducible headless/open-with diagnostic run without
-        // changing persisted user preferences.
-        if CommandLine.arguments.contains("--vtplayer-fi2-sr2") {
-            self.superResolutionLevel = 2
-            self.frameInterpolationLevel = 2
+        // Allows a reproducible open-with diagnostic run without
+        // changing saved playback settings or recent-video history.
+        if let override = VTPlayerDiagnosticRunMode.enhancementOverride(arguments: CommandLine.arguments) {
+            self.superResolutionLevel = override.superResolutionLevel
+            self.frameInterpolationLevel = override.frameInterpolationLevel
         }
         #endif
         self.appliedPipelineConfiguration = self.draftPipelineConfiguration
@@ -1137,6 +1140,9 @@ final class VTPlayerViewModel {
     #endif
 
     func saveProgress() {
+        #if os(macOS)
+        guard !isDiagnosticPlaybackRunEnabled else { return }
+        #endif
         guard let url = videoURL else { return }
         guard shouldContinueVideoPlayback else {
             UserDefaults.standard.removeObject(forKey: Self.videoProgressKey(for: url))

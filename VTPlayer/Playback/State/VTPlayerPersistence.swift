@@ -4,8 +4,41 @@ import SwiftUI
 import AVFoundation
 import VideoToolbox
 
+enum VTPlayerDiagnosticRunMode {
+    static let enhancementArgument = "--vtplayer-fi2-sr2"
+
+    static func isEnabled(arguments: [String]) -> Bool {
+        arguments.contains(enhancementArgument)
+    }
+
+    static func enhancementOverride(arguments: [String]) -> (
+        superResolutionLevel: Float,
+        frameInterpolationLevel: Int,
+        qualitySuperResolutionScaleFactor: Int
+    )? {
+        guard isEnabled(arguments: arguments) else { return nil }
+        return (
+            superResolutionLevel: 2,
+            frameInterpolationLevel: 2,
+            qualitySuperResolutionScaleFactor: 0
+        )
+    }
+
+    static func shouldPersistUserData(arguments: [String]) -> Bool {
+        !isEnabled(arguments: arguments)
+    }
+}
+
 extension VTPlayerViewModel {
     // MARK: - Per-Video Settings Persistence
+
+    var isDiagnosticPlaybackRunEnabled: Bool {
+        #if os(macOS)
+        VTPlayerDiagnosticRunMode.isEnabled(arguments: CommandLine.arguments)
+        #else
+        false
+        #endif
+    }
 
     private static var videoHistoryKeyPrefixes: [String] {
         [
@@ -97,6 +130,9 @@ extension VTPlayerViewModel {
         guard hasUnambiguousLegacyIdentity(for: url) else { return nil }
         let legacyKey = "VTPlaybackProgress_\(url.lastPathComponent)"
         guard let legacy = defaults.object(forKey: legacyKey) as? NSNumber else { return nil }
+        #if os(macOS)
+        guard !isDiagnosticPlaybackRunEnabled else { return legacy.doubleValue }
+        #endif
         defaults.set(legacy.doubleValue, forKey: currentKey)
         return legacy.doubleValue
     }
@@ -112,6 +148,9 @@ extension VTPlayerViewModel {
     }
 
     func saveVideoSettings() {
+        #if os(macOS)
+        guard !isDiagnosticPlaybackRunEnabled else { return }
+        #endif
         guard let url = videoURL else { return }
         #if os(macOS)
         let pipelineConfiguration = !processingEnhancementsEnabled
@@ -143,7 +182,7 @@ extension VTPlayerViewModel {
         UserDefaults.standard.set(settings, forKey: Self.videoSettingsKey(for: url))
     }
 
-    func loadVideoSettings(for url: URL) {
+    func loadVideoSettings(for url: URL, launchArguments: [String] = CommandLine.arguments) {
         let defaults = UserDefaults.standard
         let currentKey = Self.videoSettingsKey(for: url)
         let settings = defaults.dictionary(forKey: currentKey)
@@ -151,10 +190,16 @@ extension VTPlayerViewModel {
                 ? defaults.dictionary(forKey: Self.videoSettingsKey(for: url.lastPathComponent))
                 : nil)
         guard let settings else {
-            applyDefaultPlaybackSettings()
+            applyDefaultPlaybackSettings(launchArguments: launchArguments)
             return
         }
-        if defaults.dictionary(forKey: currentKey) == nil {
+        #if os(macOS)
+        let shouldPersistLegacyMigration = VTPlayerDiagnosticRunMode
+            .shouldPersistUserData(arguments: launchArguments)
+        #else
+        let shouldPersistLegacyMigration = true
+        #endif
+        if defaults.dictionary(forKey: currentKey) == nil, shouldPersistLegacyMigration {
             defaults.set(settings, forKey: currentKey)
         }
         superResolutionLevel = (settings["superResolutionLevel"] as? NSNumber)?.floatValue ?? 0
@@ -177,10 +222,11 @@ extension VTPlayerViewModel {
         continueVideoPlaybackPreference = ContinueVideoPlaybackPreference(
             rawValue: settings["continueVideoPlaybackPreference"] as? Int ?? 0
         ) ?? .default
+        applyDiagnosticEnhancementOverride(arguments: launchArguments)
         stageLoadedPipelineConfigurationForApply()
     }
 
-    func applyDefaultPlaybackSettings() {
+    func applyDefaultPlaybackSettings(launchArguments: [String] = CommandLine.arguments) {
         superResolutionLevel = 0
         frameInterpolationLevel = 0
         playbackSpeed = 1.0
@@ -203,7 +249,19 @@ extension VTPlayerViewModel {
         denoiseStrength = UserDefaults.standard.double(forKey: "VTDefaultDNLevel")
         qualityPrioritization = 1
         continueVideoPlaybackPreference = .default
+        applyDiagnosticEnhancementOverride(arguments: launchArguments)
         stageLoadedPipelineConfigurationForApply()
+    }
+
+    private func applyDiagnosticEnhancementOverride(arguments: [String]) {
+        #if os(macOS)
+        guard let override = VTPlayerDiagnosticRunMode.enhancementOverride(arguments: arguments) else {
+            return
+        }
+        superResolutionLevel = override.superResolutionLevel
+        frameInterpolationLevel = override.frameInterpolationLevel
+        qualitySuperResolutionScaleFactor = override.qualitySuperResolutionScaleFactor
+        #endif
     }
 
     private func stageLoadedPipelineConfigurationForApply() {

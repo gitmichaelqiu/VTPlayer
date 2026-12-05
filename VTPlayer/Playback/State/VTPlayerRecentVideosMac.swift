@@ -8,6 +8,7 @@ extension VTPlayerViewModel {
     }
 
     func saveSecurityScopedBookmark(for url: URL) {
+        guard !isDiagnosticPlaybackRunEnabled else { return }
         do {
             let bookmark = try url.bookmarkData(
                 options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
@@ -71,11 +72,14 @@ extension VTPlayerViewModel {
             }
             self.recentVideos = urls
             let paths = urls.map { $0.absoluteString }
-            UserDefaults.standard.set(paths, forKey: "VTRecentVideosMac")
+            if !isDiagnosticPlaybackRunEnabled {
+                UserDefaults.standard.set(paths, forKey: "VTRecentVideosMac")
+            }
         }
     }
 
     func recordRecentDateIfNeeded(for url: URL) {
+        guard !isDiagnosticPlaybackRunEnabled else { return }
         var addedDates = UserDefaults.standard.dictionary(forKey: "VTRecentVideosDatesMac") as? [String: Double] ?? [:]
         if addedDates[url.path] == nil {
             addedDates[url.path] = Date().timeIntervalSince1970
@@ -87,6 +91,7 @@ extension VTPlayerViewModel {
     }
 
     func addRecentVideoMac(_ url: URL) {
+        guard !isDiagnosticPlaybackRunEnabled else { return }
         var list = self.recentVideos.filter { $0 != url }
         list.insert(url, at: 0)
         if list.count > 50 {

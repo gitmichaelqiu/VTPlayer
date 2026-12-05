@@ -203,9 +203,11 @@ extension VTPlayerViewModel {
                           self.videoURL == url else { return }
 
                     #if os(macOS)
-                    NSDocumentController.shared.noteNewRecentDocumentURL(url)
-                    self.recordRecentDateIfNeeded(for: url)
-                    self.addRecentVideoMac(url)
+                    if !self.isDiagnosticPlaybackRunEnabled {
+                        NSDocumentController.shared.noteNewRecentDocumentURL(url)
+                        self.recordRecentDateIfNeeded(for: url)
+                        self.addRecentVideoMac(url)
+                    }
                     #endif
                     
                     self.duration = durationSecs
