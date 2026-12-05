@@ -90,8 +90,7 @@ actor EnhancedFrameHEVCChunkWriter {
     private let expectedFrameRate: Int
     private let maximumKeyFrameInterval: Int
     private var writer: AVAssetWriter?
-    private var input: AVAssetWriterInput?
-    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var receiver: AVAssetWriterInput.PixelBufferReceiver?
     private var startTime: CMTime?
     private var lastPresentationTime: CMTime?
     private var firstGroupIndex: Int?
@@ -130,60 +129,68 @@ actor EnhancedFrameHEVCChunkWriter {
         if writer == nil {
             try startWriter(for: pixelBuffer, at: presentationTime)
         }
-        guard let startTime, let input, let adaptor else {
+        guard let startTime, let writer, let receiver else {
             throw EnhancedFrameDiskCacheError.invalidFrameData
-        }
-
-        while !input.isReadyForMoreMediaData {
-            try Task.checkCancellation()
-            guard writer?.status == .writing else {
-                NSLog("CACHE: HEVC writer left writing state before append: %@", writer?.error?.localizedDescription ?? "unknown encoder error")
-                throw writer?.error ?? EnhancedFrameDiskCacheError.invalidFrameData
-            }
-            try await Task.sleep(for: .milliseconds(2))
         }
 
         let relativeTime = CMTimeSubtract(presentationTime, startTime)
         guard relativeTime.isValid, relativeTime >= .zero else {
             NSLog("CACHE: invalid HEVC chunk-relative timestamp original=%@ start=%@", String(describing: presentationTime), String(describing: startTime))
-            throw writer?.error ?? EnhancedFrameDiskCacheError.invalidFrameData
-        }
-        guard adaptor.append(pixelBuffer, withPresentationTime: relativeTime) else {
-            NSLog("CACHE: HEVC writer rejected a frame: %@", writer?.error?.localizedDescription ?? "unknown encoder error")
-            throw writer?.error ?? EnhancedFrameDiskCacheError.invalidFrameData
+            throw writer.error ?? EnhancedFrameDiskCacheError.invalidFrameData
         }
 
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let attachmentData = try Self.encodedAttachments(for: pixelBuffer)
         let attachmentIdentifier = attachmentData.map {
             SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined()
         }
+        let groupIndex = cachedFrame.groupIndex
+        let isInterpolated = frame.isInterpolated
+
+        try Task.checkCancellation()
+        do {
+            try await receiver.append(
+                CVReadOnlyPixelBuffer(unsafeBuffer: pixelBuffer),
+                with: relativeTime
+            )
+        } catch {
+            NSLog("CACHE: HEVC writer rejected a frame: %@", writer.error?.localizedDescription ?? error.localizedDescription)
+            throw writer.error ?? error
+        }
+        try Task.checkCancellation()
+        guard !isFinished, writer.status == .writing else {
+            throw writer.error ?? CancellationError()
+        }
+
         if let attachmentData, let attachmentIdentifier {
             attachmentTable[attachmentIdentifier] = attachmentData
         }
         frameMetadata.append(EnhancedFrameCacheEncodedFrameMetadata(
-            groupIndex: cachedFrame.groupIndex,
-            pixelFormat: CVPixelBufferGetPixelFormatType(pixelBuffer),
-            width: CVPixelBufferGetWidth(pixelBuffer),
-            height: CVPixelBufferGetHeight(pixelBuffer),
+            groupIndex: groupIndex,
+            pixelFormat: pixelFormat,
+            width: width,
+            height: height,
             presentationTimeValue: presentationTime.value,
             presentationTimeScale: presentationTime.timescale,
             presentationTimeFlags: presentationTime.flags.rawValue,
             presentationTimeEpoch: presentationTime.epoch,
-            isInterpolated: frame.isInterpolated,
+            isInterpolated: isInterpolated,
             attachmentIdentifier: attachmentIdentifier
         ))
-        firstGroupIndex = min(firstGroupIndex ?? cachedFrame.groupIndex, cachedFrame.groupIndex)
-        lastGroupIndex = max(lastGroupIndex ?? cachedFrame.groupIndex, cachedFrame.groupIndex)
+        firstGroupIndex = min(firstGroupIndex ?? groupIndex, groupIndex)
+        lastGroupIndex = max(lastGroupIndex ?? groupIndex, groupIndex)
         lastPresentationTime = presentationTime
     }
 
     func finish() async throws -> EnhancedFrameCacheEncodedChunk {
-        guard !isFinished, let writer, !frameMetadata.isEmpty,
+        guard !isFinished, let writer, let receiver, !frameMetadata.isEmpty,
               let firstGroupIndex, let lastGroupIndex else {
             throw EnhancedFrameDiskCacheError.invalidFrameData
         }
         isFinished = true
-        input?.markAsFinished()
+        receiver.finish()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             writer.finishWriting {
                 continuation.resume()
@@ -224,8 +231,7 @@ actor EnhancedFrameHEVCChunkWriter {
     func cancel() {
         writer?.cancelWriting()
         writer = nil
-        input = nil
-        adaptor = nil
+        receiver = nil
         isFinished = true
         try? FileManager.default.removeItem(at: outputURL)
     }
@@ -360,28 +366,26 @@ actor EnhancedFrameHEVCChunkWriter {
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         input.expectsMediaDataInRealTime = false
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: input,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
-            ]
+        var pixelBufferAttributes = CVPixelBufferCreationAttributes(
+            pixelFormatType: CVPixelFormatType(rawValue: pixelFormat),
+            size: CVImageSize(width: width, height: height)
         )
+        pixelBufferAttributes.backing = .ioSurface
         guard writer.canAdd(input) else {
             NSLog("CACHE: AVAssetWriter rejected the HEVC video input configuration")
             throw EnhancedFrameDiskCacheError.invalidFrameData
         }
-        writer.add(input)
+        let receiver = writer.inputPixelBufferReceiver(
+            for: input,
+            pixelBufferAttributes: pixelBufferAttributes
+        )
         guard writer.startWriting() else {
             NSLog("CACHE: AVAssetWriter failed to start: %@", writer.error?.localizedDescription ?? "unknown encoder error")
             throw writer.error ?? EnhancedFrameDiskCacheError.invalidFrameData
         }
         writer.startSession(atSourceTime: .zero)
         self.writer = writer
-        self.input = input
-        self.adaptor = adaptor
+        self.receiver = receiver
         self.startTime = presentationTime
     }
 
