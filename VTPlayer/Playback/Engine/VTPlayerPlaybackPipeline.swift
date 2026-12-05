@@ -611,10 +611,11 @@ extension VTPlayerViewModel {
                 #if os(macOS)
                 if usesLiveDedicatedPresentation,
                    let presentationQueue = self.fullCachePresentationQueue {
+                    let queueEpoch = presentationQueue.currentEpoch()
                     let admissionStart = DispatchTime.now()
                     while !Task.isCancelled && gen == self.playbackGeneration &&
                         sourceSeekGeneration.withLock({ $0 }) == self.seekGeneration {
-                        switch presentationQueue.enqueue(frame, generation: gen) {
+                        switch presentationQueue.enqueue(frame, generation: gen, epoch: queueEpoch) {
                         case .enqueued:
                             let admissionMilliseconds = Double(
                                 DispatchTime.now().uptimeNanoseconds - admissionStart.uptimeNanoseconds
@@ -629,8 +630,15 @@ extension VTPlayerViewModel {
                             resumeAfterFramePrerollIfReady()
                             return true
                         case .capacityExceeded:
-                            try? await Task.sleep(nanoseconds: 2_000_000)
+                            guard (try? await presentationQueue.waitForCapacity(
+                                for: frame,
+                                generation: gen,
+                                epoch: queueEpoch
+                            )) == true else {
+                                return false
+                            }
                         case .rejected:
+                            guard presentationQueue.currentEpoch() == queueEpoch else { return false }
                             self.srInitializationError = "Enhanced frames arrived out of presentation order."
                             return false
                         }
@@ -1202,7 +1210,13 @@ extension VTPlayerViewModel {
                                             prerollFrameBytes = max(prerollFrameBytes, CVPixelBufferGetDataSize(frame.buffer))
                                             resumeAfterFramePrerollIfReady(force: true)
                                         }
-                                        try? await Task.sleep(nanoseconds: 2_000_000)
+                                        guard (try? await liveQueue.waitForCapacity(
+                                            for: frame,
+                                            generation: gen,
+                                            epoch: queueEpoch
+                                        )) == true else {
+                                            break
+                                        }
                                         continue
                                     case .rejected:
                                         break
