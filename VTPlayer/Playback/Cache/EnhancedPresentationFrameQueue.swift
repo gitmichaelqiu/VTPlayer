@@ -46,6 +46,7 @@ nonisolated private struct EnhancedPresentationQueueCapacityWaiter: @unchecked S
     let generation: UInt64
     let epoch: UInt64
     let requiredBytes: Int
+    let requiredFrameCount: Int
     let continuation: CheckedContinuation<Bool, any Error>
 }
 
@@ -99,8 +100,8 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
         }
     }
 
-    func enqueue(contentsOf frames: [VTFrame], generation: UInt64) -> Bool {
-        enqueueResult(contentsOf: frames, generation: generation) == .enqueued
+    func enqueue(contentsOf frames: [VTFrame], generation: UInt64, epoch: UInt64? = nil) -> Bool {
+        enqueueResult(contentsOf: frames, generation: generation, epoch: epoch) == .enqueued
     }
 
     func currentEpoch() -> UInt64 {
@@ -112,8 +113,38 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
         generation: UInt64,
         epoch: UInt64
     ) async throws -> Bool {
-        let requiredBytes = CVPixelBufferGetDataSize(frame.buffer)
-        guard capacityFrames > 0, requiredBytes <= capacityBytes else {
+        return try await waitForCapacity(
+            requiredBytes: CVPixelBufferGetDataSize(frame.buffer),
+            requiredFrameCount: 1,
+            generation: generation,
+            epoch: epoch
+        )
+    }
+
+    func waitForCapacity(
+        for frames: [VTFrame],
+        generation: UInt64,
+        epoch: UInt64
+    ) async throws -> Bool {
+        guard !frames.isEmpty else { return true }
+        return try await waitForCapacity(
+            requiredBytes: totalByteCount(for: frames),
+            requiredFrameCount: frames.count,
+            generation: generation,
+            epoch: epoch
+        )
+    }
+
+    private func waitForCapacity(
+        requiredBytes: Int,
+        requiredFrameCount: Int,
+        generation: UInt64,
+        epoch: UInt64
+    ) async throws -> Bool {
+        guard capacityFrames > 0,
+              requiredFrameCount > 0,
+              requiredFrameCount <= capacityFrames,
+              requiredBytes <= capacityBytes else {
             throw EnhancedPresentationQueueWaitError.frameCannotFit
         }
         try Task.checkCancellation()
@@ -128,13 +159,18 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
                     guard state.generation == generation, state.epoch == epoch else {
                         return .success(false)
                     }
-                    if hasCapacity(requiredBytes: requiredBytes, in: state) {
+                    if hasCapacity(
+                        requiredBytes: requiredBytes,
+                        requiredFrameCount: requiredFrameCount,
+                        in: state
+                    ) {
                         return .success(true)
                     }
                     state.capacityWaiters[waiterID] = EnhancedPresentationQueueCapacityWaiter(
                         generation: generation,
                         epoch: epoch,
                         requiredBytes: requiredBytes,
+                        requiredFrameCount: requiredFrameCount,
                         continuation: continuation
                     )
                     return nil
@@ -176,13 +212,14 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
 
     func enqueueResult(
         contentsOf frames: [VTFrame],
-        generation: UInt64
+        generation: UInt64,
+        epoch: UInt64? = nil
     ) -> EnhancedPresentationEnqueueResult {
         state.withLock { state in
-            guard state.generation == generation, !frames.isEmpty else { return .rejected }
-            let byteCount = frames.reduce(into: 0) { total, frame in
-                total += CVPixelBufferGetDataSize(frame.buffer)
-            }
+            guard state.generation == generation,
+                  epoch == nil || state.epoch == epoch,
+                  !frames.isEmpty else { return .rejected }
+            let byteCount = totalByteCount(for: frames)
             guard byteCount <= capacityBytes,
                   frames.count <= capacityFrames else { return .rejected }
             guard
@@ -325,10 +362,23 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
         state.startIndex = 0
     }
 
-    private func hasCapacity(requiredBytes: Int, in state: EnhancedPresentationFrameQueueState) -> Bool {
-        requiredBytes <= capacityBytes &&
-            state.queuedByteUsage <= capacityBytes - requiredBytes &&
-            state.frames.count - state.startIndex < capacityFrames
+    private func hasCapacity(
+        requiredBytes: Int,
+        requiredFrameCount: Int,
+        in state: EnhancedPresentationFrameQueueState
+    ) -> Bool {
+        guard requiredBytes <= capacityBytes,
+              requiredFrameCount > 0,
+              requiredFrameCount <= capacityFrames else { return false }
+        return state.queuedByteUsage <= capacityBytes - requiredBytes &&
+            state.frames.count - state.startIndex <= capacityFrames - requiredFrameCount
+    }
+
+    private func totalByteCount(for frames: [VTFrame]) -> Int {
+        frames.reduce(into: 0) { total, frame in
+            let (sum, overflow) = total.addingReportingOverflow(CVPixelBufferGetDataSize(frame.buffer))
+            total = overflow ? Int.max : sum
+        }
     }
 
     private func takeReadyCapacityWaiters(
@@ -336,7 +386,11 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
     ) -> [(EnhancedPresentationQueueCapacityWaiter, Bool)] {
         let readyIDs = state.capacityWaiters.compactMap { id, waiter in
             let isStale = waiter.generation != state.generation || waiter.epoch != state.epoch
-            return isStale || hasCapacity(requiredBytes: waiter.requiredBytes, in: state) ? id : nil
+            return isStale || hasCapacity(
+                requiredBytes: waiter.requiredBytes,
+                requiredFrameCount: waiter.requiredFrameCount,
+                in: state
+            ) ? id : nil
         }
         return readyIDs.compactMap { id in
             guard let waiter = state.capacityWaiters.removeValue(forKey: id) else { return nil }

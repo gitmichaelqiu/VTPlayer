@@ -903,6 +903,7 @@ extension VTPlayerViewModel {
                         handledGeneration = request.generation
                         notifiedPrerollGeneration = nil
                         presentationQueue.reset(generation: handledGeneration)
+                        var queueEpoch = presentationQueue.currentEpoch()
                         let startTime = request.presentationTime
                         guard var groupIndex = try? await diskCache.groupIndex(
                             atOrAfter: startTime,
@@ -945,12 +946,6 @@ extension VTPlayerViewModel {
                         while !Task.isCancelled {
                             let latestRequest = readerControl.request()
                             guard latestRequest.generation == handledGeneration else { break }
-                            let queueSnapshot = presentationQueue.snapshot()
-                            guard queueSnapshot.frameCount <
-                                maximumPresentationReserveFrames - (maximumCachedFramesPerGroup ?? 1) else {
-                                try? await Task.sleep(nanoseconds: 8_000_000)
-                                continue
-                            }
 
                             guard let readTask = readTasks.removeValue(forKey: groupIndex) else {
                                 break
@@ -965,17 +960,53 @@ extension VTPlayerViewModel {
                             #if os(macOS)
                             let admissionSignpost = MacPresentationSignposts.begin("FullCacheAdmission")
                             #endif
-                            let admitted = presentationQueue.enqueue(
-                                contentsOf: frames,
-                                generation: handledGeneration
-                            )
+                            var admitted = false
+                            while !Task.isCancelled {
+                                switch presentationQueue.enqueueResult(
+                                    contentsOf: frames,
+                                    generation: handledGeneration,
+                                    epoch: queueEpoch
+                                ) {
+                                case .enqueued:
+                                    admitted = true
+                                case .capacityExceeded:
+                                    let hasCapacity: Bool
+                                    do {
+                                        hasCapacity = try await presentationQueue.waitForCapacity(
+                                            for: frames,
+                                            generation: handledGeneration,
+                                            epoch: queueEpoch
+                                        )
+                                    } catch {
+                                        break
+                                    }
+                                    if !hasCapacity {
+                                        guard !Task.isCancelled,
+                                              readerControl.request().generation == handledGeneration else {
+                                            break
+                                        }
+                                        queueEpoch = presentationQueue.currentEpoch()
+                                    }
+                                    continue
+                                case .rejected:
+                                    guard !Task.isCancelled,
+                                          readerControl.request().generation == handledGeneration else {
+                                        break
+                                    }
+                                    let currentEpoch = presentationQueue.currentEpoch()
+                                    guard currentEpoch != queueEpoch else { break }
+                                    queueEpoch = currentEpoch
+                                    continue
+                                }
+                                break
+                            }
                             #if os(macOS)
                             MacPresentationSignposts.end(
                                 "FullCacheAdmission",
                                 identifier: admissionSignpost
                             )
                             #endif
-                            guard admitted else { continue }
+                            guard admitted else { break }
                             presentationQueue.recordCacheHitGroup(
                                 generation: handledGeneration,
                                 sampledOutFrames: max(0, fiLevel - frames.count)

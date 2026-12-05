@@ -350,6 +350,82 @@ final class EnhancedPresentationFrameQueueTests: XCTestCase {
         XCTAssertTrue(hasCapacity)
     }
 
+    func testBatchCapacityWaitWakesWhenEnoughFrameSlotsAreFreed() async throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 3, generation: 1)
+        let frames = try (0..<4).map {
+            try makeFrame(time: CMTime(value: Int64($0), timescale: 30), interpolated: false)
+        }
+        let epoch = queue.currentEpoch()
+        XCTAssertEqual(
+            queue.enqueueResult(contentsOf: Array(frames.prefix(2)), generation: 1, epoch: epoch),
+            .enqueued
+        )
+        let batch = Array(frames.suffix(2))
+        XCTAssertEqual(
+            queue.enqueueResult(contentsOf: batch, generation: 1, epoch: epoch),
+            .capacityExceeded
+        )
+
+        let waiter = Task {
+            try await queue.waitForCapacity(for: batch, generation: 1, epoch: epoch)
+        }
+        await waitForCapacityWaiters(1, on: queue)
+        _ = queue.dequeueNewestDue(
+            at: 0.04,
+            after: .negativeInfinity,
+            catchesUpInterpolation: true
+        )
+
+        let hasCapacity = try await waiter.value
+        XCTAssertTrue(hasCapacity)
+        XCTAssertEqual(
+            queue.enqueueResult(contentsOf: batch, generation: 1, epoch: epoch),
+            .enqueued
+        )
+        XCTAssertEqual(queue.snapshot().frameCount, 2)
+    }
+
+    func testBatchCapacityWaitRejectsBatchThatCanNeverFit() async throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 1, generation: 1)
+        let frames = try [
+            makeFrame(time: .zero, interpolated: false),
+            makeFrame(time: CMTime(value: 1, timescale: 30), interpolated: false)
+        ]
+
+        do {
+            _ = try await queue.waitForCapacity(
+                for: frames,
+                generation: 1,
+                epoch: queue.currentEpoch()
+            )
+            XCTFail("A batch larger than the queue must not wait forever for capacity.")
+        } catch EnhancedPresentationQueueWaitError.frameCannotFit {
+            XCTAssertEqual(queue.pendingCapacityWaiterCountForTesting(), 0)
+        }
+    }
+
+    func testBatchCapacityWaitRejectsBatchThatExceedsByteLimit() async throws {
+        let first = try makeFrame(time: .zero, interpolated: false)
+        let second = try makeFrame(time: CMTime(value: 1, timescale: 30), interpolated: false)
+        let frameBytes = CVPixelBufferGetDataSize(first.buffer)
+        let queue = EnhancedPresentationFrameQueue(
+            capacityBytes: frameBytes * 2 - 1,
+            capacityFrames: 4,
+            generation: 1
+        )
+
+        do {
+            _ = try await queue.waitForCapacity(
+                for: [first, second],
+                generation: 1,
+                epoch: queue.currentEpoch()
+            )
+            XCTFail("A batch larger than the byte limit must not wait forever for capacity.")
+        } catch EnhancedPresentationQueueWaitError.frameCannotFit {
+            XCTAssertEqual(queue.pendingCapacityWaiterCountForTesting(), 0)
+        }
+    }
+
     func testCapacityWaitHonorsFrameByteLimit() async throws {
         let first = try makeFrame(time: .zero, interpolated: false)
         let next = try makeFrame(time: CMTime(value: 1, timescale: 120), interpolated: true)
@@ -380,7 +456,9 @@ final class EnhancedPresentationFrameQueueTests: XCTestCase {
 
         let hasCapacity = try await waiter.value
         XCTAssertFalse(hasCapacity)
-        XCTAssertNotEqual(queue.currentEpoch(), epoch)
+        let currentEpoch = queue.currentEpoch()
+        XCTAssertNotEqual(currentEpoch, epoch)
+        XCTAssertEqual(queue.enqueue(next, generation: 1, epoch: currentEpoch), .enqueued)
     }
 
     func testCapacityWaitCanBeCancelledWithoutQueueActivity() async throws {
