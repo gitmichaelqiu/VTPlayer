@@ -141,7 +141,7 @@ extension VTPlayerViewModel {
         #endif
         NSLog("PIPELINE: source=\(videoWidth)x\(videoHeight) input=\(pipelineWidth)x\(pipelineHeight) fi=\(configuration.frameInterpolationLevel)x sr=\(configuration.superResolutionLevel)x qsr=\(configuration.qualitySuperResolutionScaleFactor)x sourceFPS=\(String(format: "%.3f", sourceFrameRate)) targetFPS=\(String(format: "%.3f", targetFrameRate))")
 
-        lockCache { clearProcessedFrameCache() }
+        clearProcessedFrameCache()
         let restartStartTime: CMTime?
         if let player {
             var candidate = restartAnchorPTS ?? player.currentTime()
@@ -585,7 +585,9 @@ extension VTPlayerViewModel {
                         self.cacheCanAccept(byteCount)
                     }
                     if hasRoomAfterCompaction { return true }
-                    try? await Task.sleep(nanoseconds: 10_000_000)
+                    guard await self.processedFrameCacheChangeSignal.waitForChange() else {
+                        return false
+                    }
                 }
                 return false
             }
@@ -1114,7 +1116,9 @@ extension VTPlayerViewModel {
                 let liveFrameLimit = self.bufferedFrameLimit
                 #endif
                 if count >= liveFrameLimit {
-                    try? await Task.sleep(nanoseconds: 10_000_000)
+                    guard await self.processedFrameCacheChangeSignal.waitForChange() else {
+                        break
+                    }
                     continue
                 }
 

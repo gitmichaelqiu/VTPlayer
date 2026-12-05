@@ -34,6 +34,35 @@ final class EnhancedPresentationFrameQueueTests: XCTestCase {
         XCTAssertEqual(snapshot.capacityWaiterCount, 0)
     }
 
+    @MainActor
+    func testProcessedFrameCacheChangeSignalWakesAllWaiters() async {
+        let signal = ProcessedFrameCacheChangeSignal()
+        let first = Task { @MainActor in await signal.waitForChange() }
+        let second = Task { @MainActor in await signal.waitForChange() }
+        await waitForCacheChangeWaiters(2, on: signal)
+
+        signal.signal()
+
+        let firstChanged = await first.value
+        let secondChanged = await second.value
+        XCTAssertTrue(firstChanged)
+        XCTAssertTrue(secondChanged)
+        XCTAssertEqual(signal.pendingWaiterCountForTesting, 0)
+    }
+
+    @MainActor
+    func testProcessedFrameCacheChangeSignalCanCancelWaiter() async {
+        let signal = ProcessedFrameCacheChangeSignal()
+        let waiter = Task { @MainActor in await signal.waitForChange() }
+        await waitForCacheChangeWaiters(1, on: signal)
+
+        waiter.cancel()
+
+        let changed = await waiter.value
+        XCTAssertFalse(changed)
+        XCTAssertEqual(signal.pendingWaiterCountForTesting, 0)
+    }
+
     func testOnlyStatelessSpatialPipelineSkipsWarmupProcessing() {
         var configuration = AppliedPipelineConfiguration.disabled
         configuration.superResolutionLevel = 2
@@ -654,6 +683,18 @@ final class EnhancedPresentationFrameQueueTests: XCTestCase {
             await Task.yield()
         }
         XCTFail("Expected \(count) capacity waiter(s) to register.")
+    }
+
+    @MainActor
+    private func waitForCacheChangeWaiters(
+        _ count: Int,
+        on signal: ProcessedFrameCacheChangeSignal
+    ) async {
+        for _ in 0..<1_000 {
+            if signal.pendingWaiterCountForTesting == count { return }
+            await Task.yield()
+        }
+        XCTFail("Expected \(count) processed-cache change waiter(s) to register.")
     }
 
     private func waitForReaderControlWaiters(

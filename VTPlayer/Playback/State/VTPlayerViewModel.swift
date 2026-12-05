@@ -16,6 +16,44 @@ import AppKit
 import UniformTypeIdentifiers
 #endif
 
+@MainActor
+final class ProcessedFrameCacheChangeSignal {
+    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+
+    func waitForChange() async -> Bool {
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                waiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeWaiter(waiterID, changed: false)
+            }
+        }
+    }
+
+    func signal() {
+        guard !waiters.isEmpty else { return }
+        let pending = Array(waiters.values)
+        waiters.removeAll(keepingCapacity: true)
+        for continuation in pending {
+            continuation.resume(returning: true)
+        }
+    }
+
+    var pendingWaiterCountForTesting: Int { waiters.count }
+
+    private func resumeWaiter(_ waiterID: UUID, changed: Bool) {
+        guard let continuation = waiters.removeValue(forKey: waiterID) else { return }
+        continuation.resume(returning: changed)
+    }
+}
+
 /// The Main ViewModel managing the playback loop, synchronization, and processor pipeline.
 @Observable
 @MainActor
@@ -682,6 +720,7 @@ final class VTPlayerViewModel {
     @ObservationIgnored var processedFrameCacheStart = 0
     @ObservationIgnored var processedFrameCacheByteUsage = 0
     @ObservationIgnored var processedFrameByteEstimate = 0
+    @ObservationIgnored let processedFrameCacheChangeSignal = ProcessedFrameCacheChangeSignal()
     #if os(macOS)
     @ObservationIgnored var fullCachePresentationQueue: EnhancedPresentationFrameQueue?
     @ObservationIgnored var fullCacheReaderControl: EnhancedPresentationReaderControl?
@@ -736,9 +775,12 @@ final class VTPlayerViewModel {
     }
 
     func clearProcessedFrameCache() {
-        processedFrameCache.removeAll(keepingCapacity: true)
-        processedFrameCacheStart = 0
-        processedFrameCacheByteUsage = 0
+        lockCache {
+            processedFrameCache.removeAll(keepingCapacity: true)
+            processedFrameCacheStart = 0
+            processedFrameCacheByteUsage = 0
+        }
+        processedFrameCacheChangeSignal.signal()
     }
 
     func publishCurrentTime(_ seconds: Double, immediately: Bool = false) {

@@ -447,7 +447,7 @@ extension VTPlayerViewModel {
             transitionPlayback(to: isPipelineActive ? .paused : .readyPaused)
         }
         #endif
-        lockCache { clearProcessedFrameCache() }
+        clearProcessedFrameCache()
     }
 
     #if os(macOS)
@@ -500,7 +500,7 @@ extension VTPlayerViewModel {
             isInitializingPipeline = true
             player?.pause()
             enhancedAudioPlayer?.pause()
-            lockCache { clearProcessedFrameCache() }
+            clearProcessedFrameCache()
             lastRenderedPTS = anchor
             resetPresentationClock(at: CMTimeGetSeconds(anchor))
         }

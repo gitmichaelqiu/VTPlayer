@@ -81,7 +81,7 @@ extension VTPlayerViewModel {
         audioSyncLatency = 0
         pipelineRestartAnchorPTS = nil
         lastRenderedPTS = .zero
-        lockCache { clearProcessedFrameCache() }
+        clearProcessedFrameCache()
 
         if let observer = playerItemObserver {
             NotificationCenter.default.removeObserver(observer)

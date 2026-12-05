@@ -20,7 +20,7 @@ extension VTPlayerViewModel {
         self.saveProgress()
         self.lastRenderedPTS = .zero
         resetPresentationClock(at: seconds)
-        lockCache { self.clearProcessedFrameCache() }
+        clearProcessedFrameCache()
         self.lastPulledTime = CMTime(seconds: seconds, preferredTimescale: 600)
         Task { @MainActor in
             await self.activeCoordinator?.clearHistory()
@@ -89,7 +89,7 @@ extension VTPlayerViewModel {
         lastRenderedPTS = .zero
         lastPulledTime = .zero
         resetPresentationClock(at: 0)
-        lockCache { clearProcessedFrameCache() }
+        clearProcessedFrameCache()
         await activeCoordinator?.clearHistory()
 
         let completed = await endingPlayer.seek(
@@ -138,7 +138,7 @@ extension VTPlayerViewModel {
         }
         enhancedAudioPlayer?.awaitRenderedFrameAnchor(shouldPlay: isPlaying && !isPaused)
         
-        lockCache { self.clearProcessedFrameCache() }
+        clearProcessedFrameCache()
         self.lastPulledTime = currentTime
         self.lastRenderedPTS = currentTime
         resetPresentationClock(at: CMTimeGetSeconds(currentTime))
@@ -207,7 +207,7 @@ extension VTPlayerViewModel {
         self.saveProgress()
         self.lastRenderedPTS = .zero
         resetPresentationClock(at: seconds)
-        lockCache { self.clearProcessedFrameCache() }
+        clearProcessedFrameCache()
         self.lastPulledTime = CMTime(seconds: seconds, preferredTimescale: 600)
         Task { @MainActor in
             await self.activeCoordinator?.clearHistory()

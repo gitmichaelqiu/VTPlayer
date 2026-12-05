@@ -471,6 +471,9 @@ extension VTPlayerViewModel {
             }
             self.compactProcessedFrameCacheIfNeeded()
             }
+            if drained > 0 {
+                self.processedFrameCacheChangeSignal.signal()
+            }
         }
         #if os(macOS)
         if let presentationQueue = fullCachePresentationQueue {
