@@ -28,24 +28,31 @@ nonisolated enum EnhancedFrameRawGroupCodec {
 
     static func encode(_ frames: [VTFrame]) throws -> Data {
         var headers: [FrameHeader] = []
-        var payloads: [Data] = []
+        headers.reserveCapacity(frames.count)
+        var payloadByteCount = 0
         for frame in frames {
             let buffer = frame.buffer
             CVPixelBufferLockBaseAddress(buffer, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
             let planeCount = CVPixelBufferGetPlaneCount(buffer)
-            let planeIndices = planeCount == 0 ? [nil] : (0..<planeCount).map(Optional.some)
+            let planeTotalCount = max(1, planeCount)
             var planes: [Plane] = []
-            for plane in planeIndices {
-                let baseAddress = plane.map { CVPixelBufferGetBaseAddressOfPlane(buffer, $0) } ?? CVPixelBufferGetBaseAddress(buffer)
-                let bytesPerRow = plane.map { CVPixelBufferGetBytesPerRowOfPlane(buffer, $0) } ?? CVPixelBufferGetBytesPerRow(buffer)
-                let height = plane.map { CVPixelBufferGetHeightOfPlane(buffer, $0) } ?? CVPixelBufferGetHeight(buffer)
+            planes.reserveCapacity(planeTotalCount)
+            for index in 0..<planeTotalCount {
+                let planeIndex: Int? = planeCount == 0 ? nil : index
+                let baseAddress = planeIndex.map { CVPixelBufferGetBaseAddressOfPlane(buffer, $0) } ?? CVPixelBufferGetBaseAddress(buffer)
+                let bytesPerRow = planeIndex.map { CVPixelBufferGetBytesPerRowOfPlane(buffer, $0) } ?? CVPixelBufferGetBytesPerRow(buffer)
+                let height = planeIndex.map { CVPixelBufferGetHeightOfPlane(buffer, $0) } ?? CVPixelBufferGetHeight(buffer)
                 guard let baseAddress, bytesPerRow > 0, height > 0 else {
                     throw EnhancedFrameDiskCacheError.invalidFrameData
                 }
-                let byteCount = bytesPerRow * height
+                let (byteCount, byteCountOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+                let (newPayloadByteCount, payloadByteCountOverflow) = payloadByteCount.addingReportingOverflow(byteCount)
+                guard !byteCountOverflow, !payloadByteCountOverflow else {
+                    throw EnhancedFrameDiskCacheError.invalidFrameData
+                }
+                payloadByteCount = newPayloadByteCount
                 planes.append(Plane(bytesPerRow: bytesPerRow, height: height, byteCount: byteCount))
-                payloads.append(Data(bytes: baseAddress, count: byteCount))
             }
             let time = frame.presentationTimeStamp
             headers.append(FrameHeader(
@@ -62,11 +69,48 @@ nonisolated enum EnhancedFrameRawGroupCodec {
             ))
         }
         let headerData = try JSONEncoder().encode(GroupHeader(frames: headers))
+        let (headerAndPrefixByteCount, prefixOverflow) =
+            MemoryLayout<UInt64>.size.addingReportingOverflow(headerData.count)
+        let (encodedByteCount, payloadOverflow) =
+            headerAndPrefixByteCount.addingReportingOverflow(payloadByteCount)
+        guard !prefixOverflow, !payloadOverflow else {
+            throw EnhancedFrameDiskCacheError.invalidFrameData
+        }
+
         var data = Data()
+        data.reserveCapacity(encodedByteCount)
         var headerLength = UInt64(headerData.count).bigEndian
         data.append(Data(bytes: &headerLength, count: MemoryLayout<UInt64>.size))
         data.append(headerData)
-        for payload in payloads { data.append(payload) }
+        for (frame, header) in zip(frames, headers) {
+            let buffer = frame.buffer
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            let planeCount = CVPixelBufferGetPlaneCount(buffer)
+            let planeTotalCount = max(1, planeCount)
+            guard planeTotalCount == header.planes.count else {
+                throw EnhancedFrameDiskCacheError.invalidFrameData
+            }
+            for (index, plane) in header.planes.enumerated() {
+                let planeIndex: Int? = planeCount == 0 ? nil : index
+                let baseAddress = planeIndex.map { CVPixelBufferGetBaseAddressOfPlane(buffer, $0) } ?? CVPixelBufferGetBaseAddress(buffer)
+                let bytesPerRow = planeIndex.map { CVPixelBufferGetBytesPerRowOfPlane(buffer, $0) } ?? CVPixelBufferGetBytesPerRow(buffer)
+                let height = planeIndex.map { CVPixelBufferGetHeightOfPlane(buffer, $0) } ?? CVPixelBufferGetHeight(buffer)
+                let (byteCount, byteCountOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+                guard let baseAddress,
+                      !byteCountOverflow,
+                      bytesPerRow == plane.bytesPerRow,
+                      height == plane.height,
+                      byteCount == plane.byteCount else {
+                    throw EnhancedFrameDiskCacheError.invalidFrameData
+                }
+                let bytes = UnsafeBufferPointer(
+                    start: baseAddress.assumingMemoryBound(to: UInt8.self),
+                    count: byteCount
+                )
+                data.append(contentsOf: bytes)
+            }
+        }
         return data
     }
 
