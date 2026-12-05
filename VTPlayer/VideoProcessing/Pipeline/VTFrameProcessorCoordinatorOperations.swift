@@ -33,7 +33,8 @@ extension VTFrameProcessorCoordinator {
     }
 
     func propagateColorAttachments(from source: CVPixelBuffer, to destination: CVPixelBuffer) {
-        if !CFEqual(source, destination) {
+        let isSameBuffer = CFEqual(source, destination)
+        if !isSameBuffer {
             CVBufferPropagateAttachments(source, destination)
         }
 
@@ -44,9 +45,12 @@ extension VTFrameProcessorCoordinator {
             kCVImageBufferGammaLevelKey
         ]
         for key in colorKeys {
-            if let value = CVBufferCopyAttachment(source, key, nil) {
-                CVBufferSetAttachment(destination, key, value, .shouldPropagate)
-            } else {
+            var attachmentMode: CVAttachmentMode = .shouldNotPropagate
+            if let value = CVBufferCopyAttachment(source, key, &attachmentMode) {
+                if !isSameBuffer || attachmentMode != .shouldPropagate {
+                    CVBufferSetAttachment(destination, key, value, .shouldPropagate)
+                }
+            } else if !isSameBuffer {
                 // VideoToolbox may attach its own transfer function or matrix
                 // to FI destinations. Do not let that metadata survive when
                 // the source has no corresponding attachment.
