@@ -639,6 +639,7 @@ final class EnhancedFrameDiskCacheTests: XCTestCase {
         try await completeCache(cache, key: key)
 
         await cache.beginPlayback(for: key)
+        await cache.beginPlayback(for: key)
         try await cache.invalidateCache(for: key)
         let invalidatedStatus = try await cache.cachedStatus(for: key)
         XCTAssertNil(invalidatedStatus)
@@ -651,10 +652,42 @@ final class EnhancedFrameDiskCacheTests: XCTestCase {
                 requiredAdditionalBytes: 0
             )
         }
-        try await Task.sleep(for: .milliseconds(20))
+        await waitForPlaybackEndWaiters(1, for: key, on: cache)
+        await cache.endPlayback(for: key)
+        let remainingWaiters = await cache.pendingPlaybackEndWaiterCountForTesting(for: key)
+        XCTAssertEqual(remainingWaiters, 1)
         await cache.endPlayback(for: key)
         let replacement = try await replacementTask.value
         XCTAssertEqual(replacement.missingGroupIndices, [0])
+    }
+
+    func testInvalidatedPrepareWaitCanBeCancelled() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = EnhancedFrameDiskCache(rootDirectory: directory)
+        let key = cacheKey("invalidate-cache-cancel-waiter")
+        try await completeCache(cache, key: key)
+
+        await cache.beginPlayback(for: key)
+        try await cache.invalidateCache(for: key)
+        let replacementTask = Task {
+            try await cache.prepare(
+                key: key,
+                coverageBitmap: [true],
+                diskBudgetBytes: 1_000_000,
+                requiredAdditionalBytes: 0
+            )
+        }
+        await waitForPlaybackEndWaiters(1, for: key, on: cache)
+        replacementTask.cancel()
+
+        do {
+            _ = try await replacementTask.value
+            XCTFail("A cancelled cache preparation must stop waiting for playback.")
+        } catch is CancellationError { }
+        let remainingWaiters = await cache.pendingPlaybackEndWaiterCountForTesting(for: key)
+        XCTAssertEqual(remainingWaiters, 0)
+        await cache.endPlayback(for: key)
     }
 
     func testCorruptEncodedChunkIsRejectedAndInvalidated() async throws {
@@ -881,6 +914,18 @@ final class EnhancedFrameDiskCacheTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
+    }
+
+    private func waitForPlaybackEndWaiters(
+        _ count: Int,
+        for key: EnhancedFrameCacheKey,
+        on cache: EnhancedFrameDiskCache
+    ) async {
+        for _ in 0..<1_000 {
+            if await cache.pendingPlaybackEndWaiterCountForTesting(for: key) == count { return }
+            await Task.yield()
+        }
+        XCTFail("Expected \(count) cache preparation waiter(s) for active playback.")
     }
 
     private func makeFrame(

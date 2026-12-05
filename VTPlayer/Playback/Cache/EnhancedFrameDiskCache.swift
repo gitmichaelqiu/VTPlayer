@@ -65,6 +65,7 @@ actor EnhancedFrameDiskCache {
     private var orderedTimelineKeys: Set<String> = []
     private var orderedEncodedChunkTimelineKeys: Set<String> = []
     private var activePlaybackCounts: [EnhancedFrameCacheKey: Int] = [:]
+    private var activePlaybackEndWaiters: [EnhancedFrameCacheKey: [UUID: CheckedContinuation<Void, any Error>]] = [:]
     private var invalidatedCacheDirectories: Set<String> = []
 
     init(rootDirectory: URL? = nil, fileManager: FileManager = .default) {
@@ -126,8 +127,8 @@ actor EnhancedFrameDiskCache {
         try recoverReplacedDirectory(for: key)
         if invalidatedCacheDirectories.contains(key.directoryName) {
             while activePlaybackCounts[key] != nil {
+                try await waitForPlaybackEnd(for: key)
                 try Task.checkCancellation()
-                try await Task.sleep(for: .milliseconds(10))
             }
             let invalidDirectory = directory(for: key)
             if fileManager.fileExists(atPath: invalidDirectory.path) {
@@ -717,6 +718,10 @@ actor EnhancedFrameDiskCache {
         activePlaybackCounts[key, default: 0] += 1
     }
 
+    func pendingPlaybackEndWaiterCountForTesting(for key: EnhancedFrameCacheKey) -> Int {
+        activePlaybackEndWaiters[key]?.count ?? 0
+    }
+
     func endPlayback(for key: EnhancedFrameCacheKey) {
         guard let count = activePlaybackCounts[key] else { return }
         if count > 1 {
@@ -730,7 +735,46 @@ actor EnhancedFrameDiskCache {
                 }
                 completedManifests.removeValue(forKey: key.directoryName)
             }
+            let waiters = activePlaybackEndWaiters.removeValue(forKey: key) ?? [:]
+            for continuation in waiters.values {
+                continuation.resume(returning: ())
+            }
         }
+    }
+
+    private func waitForPlaybackEnd(for key: EnhancedFrameCacheKey) async throws {
+        guard activePlaybackCounts[key] != nil else { return }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                guard activePlaybackCounts[key] != nil else {
+                    continuation.resume(returning: ())
+                    return
+                }
+                var waiters = activePlaybackEndWaiters[key] ?? [:]
+                waiters[waiterID] = continuation
+                activePlaybackEndWaiters[key] = waiters
+            }
+        } onCancel: {
+            Task { await self.cancelPlaybackEndWaiter(for: key, id: waiterID) }
+        }
+    }
+
+    private func cancelPlaybackEndWaiter(for key: EnhancedFrameCacheKey, id: UUID) {
+        guard var waiters = activePlaybackEndWaiters[key],
+              let continuation = waiters.removeValue(forKey: id) else {
+            return
+        }
+        if waiters.isEmpty {
+            activePlaybackEndWaiters.removeValue(forKey: key)
+        } else {
+            activePlaybackEndWaiters[key] = waiters
+        }
+        continuation.resume(throwing: CancellationError())
     }
 
     /// Prevents a cache that failed integrity or decode validation from being
