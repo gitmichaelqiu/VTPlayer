@@ -491,9 +491,19 @@ final class EnhancedFrameDiskCacheTests: XCTestCase {
             let seek = CMTime(seconds: seconds, preferredTimescale: 600)
             let chunk = try await cache.encodedChunkIndex(atOrAfter: seek, for: key)
             XCTAssertEqual(chunk, expectedChunk)
+            let remainingChunks = try await cache.encodedChunkIndices(atOrAfter: seek, for: key)
+            XCTAssertEqual(remainingChunks, expectedChunk == 0 ? [0, 1] : [1])
             let frames = expectedChunk == 0 ? first.frames : second.frames
             XCTAssertNotNil(frames.first { CMTimeCompare($0.presentationTimeStamp, seek) >= 0 })
         }
+
+        let chunksForInvalidSeek = try await cache.encodedChunkIndices(atOrAfter: .invalid, for: key)
+        XCTAssertEqual(chunksForInvalidSeek, [0, 1])
+        let chunksAfterEnd = try await cache.encodedChunkIndices(
+            atOrAfter: CMTime(seconds: 10, preferredTimescale: 600),
+            for: key
+        )
+        XCTAssertEqual(chunksAfterEnd, [1])
     }
 
     func testEncodedChunkMeetsMinimumQualityAgainstEnhancedInput() async throws {
