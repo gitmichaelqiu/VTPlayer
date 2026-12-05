@@ -63,6 +63,7 @@ actor EnhancedFrameDiskCache {
     private var activeVolumeAvailableAtPreparation: Int64 = .max
     private var completedManifests: [String: Manifest] = [:]
     private var orderedTimelineKeys: Set<String> = []
+    private var orderedEncodedChunkTimelineKeys: Set<String> = []
     private var activePlaybackCounts: [EnhancedFrameCacheKey: Int] = [:]
     private var invalidatedCacheDirectories: Set<String> = []
 
@@ -523,15 +524,31 @@ actor EnhancedFrameDiskCache {
     }
 
     func encodedChunkIndex(atOrAfter presentationTime: CMTime, for key: EnhancedFrameCacheKey) throws -> Int? {
-        guard let manifest = try completedManifest(for: key), manifest.key == key else { return nil }
-        let seconds = CMTimeGetSeconds(presentationTime)
-        guard !manifest.chunks.isEmpty else { return nil }
-        guard seconds.isFinite else { return manifest.chunks.first?.chunkIndex }
-        let requestedTime = presentationTime
-        return manifest.chunks.first(where: { chunk in
-            guard let lastFrame = chunk.frames.last else { return false }
-            return CMTimeCompare(lastFrame.presentationTime, requestedTime) >= 0
-        })?.chunkIndex ?? manifest.chunks.last?.chunkIndex
+        let directoryName = key.directoryName
+        guard let manifest = try completedManifest(for: key, directoryName: directoryName),
+              manifest.key == key,
+              let chunkOffset = encodedChunkOffset(
+                atOrAfter: presentationTime,
+                in: manifest.chunks,
+                timelineIsOrdered: orderedEncodedChunkTimelineKeys.contains(directoryName)
+              ) else {
+            return nil
+        }
+        return manifest.chunks[chunkOffset].chunkIndex
+    }
+
+    func encodedChunkIndices(atOrAfter presentationTime: CMTime, for key: EnhancedFrameCacheKey) throws -> [Int] {
+        let directoryName = key.directoryName
+        guard let manifest = try completedManifest(for: key, directoryName: directoryName),
+              manifest.key == key,
+              let chunkOffset = encodedChunkOffset(
+                atOrAfter: presentationTime,
+                in: manifest.chunks,
+                timelineIsOrdered: orderedEncodedChunkTimelineKeys.contains(directoryName)
+              ) else {
+            return []
+        }
+        return manifest.chunks[chunkOffset...].map(\.chunkIndex)
     }
 
     func nextEncodedChunkIndex(after chunkIndex: Int, for key: EnhancedFrameCacheKey) throws -> Int? {
@@ -542,6 +559,24 @@ actor EnhancedFrameDiskCache {
     func encodedChunkIndices(for key: EnhancedFrameCacheKey) throws -> [Int] {
         guard let manifest = try completedManifest(for: key), manifest.key == key else { return [] }
         return manifest.chunks.map(\.chunkIndex)
+    }
+
+    private func encodedChunkOffset(
+        atOrAfter presentationTime: CMTime,
+        in chunks: [EnhancedFrameCacheEncodedChunk],
+        timelineIsOrdered: Bool
+    ) -> Int? {
+        guard !chunks.isEmpty else { return nil }
+        guard CMTimeGetSeconds(presentationTime).isFinite else { return 0 }
+
+        if timelineIsOrdered,
+           let offset = lowerBound(for: presentationTime, in: chunks) {
+            return min(offset, chunks.count - 1)
+        }
+        return chunks.firstIndex { chunk in
+            guard let lastFrame = chunk.frames.last else { return false }
+            return CMTimeCompare(lastFrame.presentationTime, presentationTime) >= 0
+        } ?? (chunks.count - 1)
     }
 
     func completedFullCache(for key: EnhancedFrameCacheKey, duration: Double) throws -> EnhancedFrameCacheStatus? {
@@ -787,6 +822,24 @@ actor EnhancedFrameDiskCache {
         } else {
             orderedTimelineKeys.remove(manifest.key.directoryName)
         }
+
+        let chunks = manifest.chunks
+        let encodedChunksAreOrdered = chunks.allSatisfy { chunk in
+            guard let lastFrame = chunk.frames.last else { return false }
+            return lastFrame.presentationTime.isValid && lastFrame.presentationTime.isNumeric
+        } && zip(chunks, chunks.dropFirst()).allSatisfy { previous, next in
+            guard let previousTime = previous.frames.last?.presentationTime,
+                  let nextTime = next.frames.last?.presentationTime else {
+                return false
+            }
+            return previous.chunkIndex < next.chunkIndex &&
+                CMTimeCompare(previousTime, nextTime) < 0
+        }
+        if encodedChunksAreOrdered {
+            orderedEncodedChunkTimelineKeys.insert(manifest.key.directoryName)
+        } else {
+            orderedEncodedChunkTimelineKeys.remove(manifest.key.directoryName)
+        }
     }
 
     private func groupEntry(for groupIndex: Int, in groups: [GroupEntry]) -> GroupEntry? {
@@ -830,6 +883,24 @@ actor EnhancedFrameDiskCache {
         while low < high {
             let middle = low + (high - low) / 2
             if CMTimeCompare(groups[middle].sourcePresentationTime, time) < 0 {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        return low
+    }
+
+    private func lowerBound(
+        for time: CMTime,
+        in chunks: [EnhancedFrameCacheEncodedChunk]
+    ) -> Int? {
+        var low = 0
+        var high = chunks.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            guard let lastFrame = chunks[middle].frames.last else { return nil }
+            if CMTimeCompare(lastFrame.presentationTime, time) < 0 {
                 low = middle + 1
             } else {
                 high = middle

@@ -707,13 +707,10 @@ extension VTPlayerViewModel {
                         handledGeneration = request.generation
                         presentationQueue.reset(generation: handledGeneration)
                         let startTime = request.presentationTime
-                        guard let chunkIndices = try? await diskCache.encodedChunkIndices(for: preparedFrameCacheKey),
-                              !chunkIndices.isEmpty,
-                              let firstChunkIndex = try? await diskCache.encodedChunkIndex(
-                                atOrAfter: startTime,
-                                for: preparedFrameCacheKey
-                              ),
-                              let firstOffset = chunkIndices.firstIndex(of: firstChunkIndex) else {
+                        guard let chunkIndices = try? await diskCache.encodedChunkIndices(
+                            atOrAfter: startTime,
+                            for: preparedFrameCacheKey
+                        ), !chunkIndices.isEmpty else {
                             try? await diskCache.invalidateCache(for: preparedFrameCacheKey)
                             await MainActor.run { [weak self] in
                                 guard let self, self.playbackGeneration == gen else { return }
@@ -725,7 +722,7 @@ extension VTPlayerViewModel {
                             }
                             return
                         }
-                        var chunkOffset = firstOffset
+                        var chunkOffset = 0
                         var decodeFailed = false
                         while !Task.isCancelled {
                             guard readerControl.request().generation == handledGeneration else { break }
