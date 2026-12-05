@@ -4,6 +4,16 @@ import XCTest
 @testable import VTPlayer
 
 final class EnhancedFrameCachePreparerIntegrationTests: XCTestCase {
+    private struct FullCacheStorageConfiguration: Decodable {
+        let video: String
+        let width: Int
+        let height: Int
+        let superResolutionScale: Float
+        let frameInterpolationLevel: Int
+        let sourceFramesPerSecond: Double
+        let displayTargetFrameRate: Int
+    }
+
     func testQualitySuperResolutionBenchmarkCompletesWithMeasuredSamples() async throws {
         let url = URL(fileURLWithPath: "/Users/michaelqiu/Projects/03_App_macOS/VTPlayer_Resources/Demo/145907-787718807_medium.mp4")
         guard FileManager.default.fileExists(atPath: url.path),
@@ -239,6 +249,106 @@ final class EnhancedFrameCachePreparerIntegrationTests: XCTestCase {
             "SPARSE_CACHE_PREPARATION: elapsedMs=\(preparationMilliseconds) " +
             "diskBytes=\(diskBytes) cachedGroups=\(result.status.availableGroupIndices.count) " +
             "readBackFrames=\(frames.count)"
+        )
+    }
+
+    func testOptionalFullCacheStorageMeasurement() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let configURL = root.appendingPathComponent("tmp/full-cache-comparison.json")
+        guard FileManager.default.fileExists(atPath: configURL.path) else {
+            throw XCTSkip("Create tmp/full-cache-comparison.json to measure HEVC full-cache storage.")
+        }
+        let config = try JSONDecoder().decode(FullCacheStorageConfiguration.self, from: Data(contentsOf: configURL))
+        let url = URL(fileURLWithPath: config.video)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw XCTSkip("The configured full-cache fixture is unavailable.")
+        }
+        let outputWidth = Int((Double(config.width) * Double(config.superResolutionScale)).rounded())
+        let outputHeight = Int((Double(config.height) * Double(config.superResolutionScale)).rounded())
+        guard VTFrameProcessorCoordinator.isLowLatencySuperResolutionSupported(
+                  width: config.width,
+                  height: config.height,
+                  scale: config.superResolutionScale
+              ),
+              VTFrameProcessorCoordinator.isFrameInterpolationSupported(width: config.width, height: config.height),
+              VTFrameProcessorCoordinator.isFrameInterpolationSupported(width: outputWidth, height: outputHeight) else {
+            throw XCTSkip("The configured SR/FI path is unavailable on this Mac.")
+        }
+
+        let configuration = AppliedPipelineConfiguration(
+            superResolutionLevel: config.superResolutionScale,
+            qualitySuperResolutionScaleFactor: 0,
+            frameInterpolationLevel: config.frameInterpolationLevel,
+            denoiseStrength: 0,
+            motionBlurStrength: 0
+        )
+        let asset = AVURLAsset(url: url)
+        let duration = CMTimeGetSeconds(try await asset.load(.duration))
+        let outputRate = min(
+            Double(max(1, config.displayTargetFrameRate)),
+            config.sourceFramesPerSecond * Double(max(1, config.frameInterpolationLevel))
+        )
+        let groupCount = Int((duration * config.sourceFramesPerSecond).rounded(.up)) + 8
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let diskCache = EnhancedFrameDiskCache(rootDirectory: directory)
+        let preparer = EnhancedFrameCachePreparer(diskCache: diskCache)
+        let benchmark = try await preparer.benchmark(
+            url: url,
+            width: config.width,
+            height: config.height,
+            sourceFramesPerSecond: config.sourceFramesPerSecond,
+            configuration: configuration,
+            qualityPrioritization: 1,
+            preferSequentialSRFI: false
+        )
+        let plan = SparseCachePlan(
+            mode: .full,
+            coveragePercent: 100,
+            coverageBitmap: Array(repeating: true, count: groupCount)
+        )
+        let estimatedBytes = EnhancedFrameCacheSizing.estimatedBytes(
+            width: outputWidth,
+            height: outputHeight,
+            frameRate: outputRate,
+            durationSeconds: duration
+        )
+        let preparationStart = DispatchTime.now().uptimeNanoseconds
+        let result = try await preparer.prepareCache(
+            url: url,
+            width: config.width,
+            height: config.height,
+            sourceFramesPerSecond: config.sourceFramesPerSecond,
+            displayTargetFrameRate: config.displayTargetFrameRate,
+            estimatedGroupCount: groupCount,
+            plan: plan,
+            configuration: configuration,
+            qualityPrioritization: 1,
+            preferSequentialSRFI: false,
+            diskBudgetBytes: 10 * 1_024 * 1_024 * 1_024,
+            estimatedRequiredBytes: estimatedBytes,
+            benchmark: benchmark
+        ) { _, _ in }
+        let preparationMilliseconds = Double(DispatchTime.now().uptimeNanoseconds - preparationStart) / 1_000_000
+        let diskBytes = try cacheFileBytes(at: directory)
+        let chunkIndices = try await diskCache.encodedChunkIndices(for: result.key)
+        let completed = try await diskCache.completedFullCache(for: result.key, duration: duration)
+
+        XCTAssertEqual(result.mode, .full)
+        XCTAssertFalse(result.status.availableGroupIndices.isEmpty)
+        XCTAssertFalse(chunkIndices.isEmpty)
+        XCTAssertNotNil(completed)
+        print(
+            "FULL_CACHE_HEVC: source=\(config.width)x\(config.height) durationSeconds=\(duration) " +
+            "sourceFPS=\(config.sourceFramesPerSecond) outputFPS=\(outputRate) " +
+            "p95GroupMs=\(benchmark.p95GroupSeconds * 1_000) " +
+            "prepareMs=\(preparationMilliseconds) estimatedBytes=\(estimatedBytes) " +
+            "diskBytes=\(diskBytes) " +
+            "estimateActualRatio=\(Double(estimatedBytes) / Double(max(1, diskBytes))) " +
+            "encodedChunks=\(chunkIndices.count) cachedGroups=\(result.status.availableGroupIndices.count)"
         )
     }
 
