@@ -27,6 +27,7 @@ public final class VTMetalRenderer: MTKView {
     internal var performanceAggregate = RendererPerformanceAggregate()
     private let gpuPerformanceRecorder = RendererGPUPerformanceRecorder()
     private let presentationPerformanceRecorder = RendererPresentationPerformanceRecorder()
+    private let sdrColorSpace = CGColorSpaceCreateDeviceRGB()
 
     // The current pixel buffer to render
     internal var currentPixelBuffer: CVPixelBuffer?
@@ -187,7 +188,7 @@ public final class VTMetalRenderer: MTKView {
     private func fullCacheEncoderConfiguration() -> MacFullCacheRendererConfiguration {
         let outputColorSpace = isExtendedDynamicRangeActive
             ? (nativeHDRColorSpace ?? extendedLinearDisplayP3ColorSpace)
-            : CGColorSpaceCreateDeviceRGB()
+            : sdrColorSpace
         return MacFullCacheRendererConfiguration(
             drawableSize: drawableSize,
             sharpness: sharpness,
@@ -424,7 +425,7 @@ public final class VTMetalRenderer: MTKView {
             bounds: targetRect,
             colorSpace: isExtendedDynamicRangeActive
                 ? (nativeHDRColorSpace ?? extendedLinearDisplayP3ColorSpace)
-                : CGColorSpaceCreateDeviceRGB()
+                : sdrColorSpace
         )
 
         trackPresentation(of: drawable)
