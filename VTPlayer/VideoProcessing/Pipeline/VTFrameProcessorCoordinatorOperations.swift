@@ -47,7 +47,9 @@ extension VTFrameProcessorCoordinator {
         for key in colorKeys {
             var attachmentMode: CVAttachmentMode = .shouldNotPropagate
             if let value = CVBufferCopyAttachment(source, key, &attachmentMode) {
-                if !isSameBuffer || attachmentMode != .shouldPropagate {
+                // The propagation pass already copied tags in this mode. Only
+                // write explicitly when promoting a non-propagating source tag.
+                if attachmentMode != .shouldPropagate {
                     CVBufferSetAttachment(destination, key, value, .shouldPropagate)
                 }
             } else if !isSameBuffer {

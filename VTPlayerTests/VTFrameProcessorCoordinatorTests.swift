@@ -3,6 +3,31 @@ import XCTest
 @testable import VTPlayer
 
 final class VTFrameProcessorCoordinatorTests: XCTestCase {
+    func testColorNormalizationUsesPropagationToReplaceExistingDestinationTag() async throws {
+        let source = try makePixelBuffer()
+        let destination = try makePixelBuffer()
+        CVBufferSetAttachment(
+            source,
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_2020,
+            .shouldPropagate
+        )
+        CVBufferSetAttachment(
+            destination,
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_709_2,
+            .shouldPropagate
+        )
+
+        let coordinator = VTFrameProcessorCoordinator()
+        await coordinator.propagateColorAttachments(from: source, to: destination)
+
+        var mode: CVAttachmentMode = .shouldNotPropagate
+        let value = CVBufferCopyAttachment(destination, kCVImageBufferColorPrimariesKey, &mode)
+        XCTAssertEqual(value as? String, kCVImageBufferColorPrimaries_ITU_R_2020 as String)
+        XCTAssertEqual(mode, .shouldPropagate)
+    }
+
     func testInPlaceColorNormalizationPreservesValuesAndPropagationModes() async throws {
         let buffer = try makePixelBuffer()
         CVBufferSetAttachment(
