@@ -298,9 +298,10 @@ actor EnhancedFrameDiskCache {
         activeChunkWriterGeneration = nil
         activeChunkFileURL = nil
 
-        let previousChunkBytes = preparedManifest!.chunks.first {
-            $0.chunkIndex == chunk.chunkIndex
-        }?.byteCount ?? 0
+        let previousChunkBytes = encodedChunk(
+            for: chunk.chunkIndex,
+            in: preparedManifest!.chunks
+        )?.byteCount ?? 0
         upsertEncodedChunk(chunk)
         preparedManifest!.byteCount += chunk.byteCount - previousChunkBytes
         preparedManifest!.lastAccess = .now
@@ -358,9 +359,10 @@ actor EnhancedFrameDiskCache {
             sourcePresentationTimeFlags: presentationTime.flags.rawValue,
             sourcePresentationTimeEpoch: presentationTime.epoch
         )
-        let previousByteCount = preparedManifest!.groups.first {
-            $0.groupIndex == groupIndex
-        }?.byteCount ?? 0
+        let previousByteCount = groupEntry(
+            for: groupIndex,
+            in: preparedManifest!.groups
+        )?.byteCount ?? 0
         upsertGroupEntry(entry)
         preparedManifest!.byteCount += entry.byteCount - previousByteCount
         preparedManifest!.lastAccess = .now
@@ -494,18 +496,18 @@ actor EnhancedFrameDiskCache {
         for key: EnhancedFrameCacheKey,
         maximumFrameCount: Int? = nil
     ) throws -> [VTFrame]? {
-        guard var manifest = try completedManifest(for: key), manifest.key == key,
+        let directoryName = key.directoryName
+        guard var manifest = try completedManifest(for: key, directoryName: directoryName), manifest.key == key,
               let entry = groupEntry(for: groupIndex, in: manifest.groups),
               let filename = entry.filename else {
             return nil
         }
-        let cacheDirectory = directory(for: key)
+        let cacheDirectory = directory(named: directoryName)
         let frames = try Self.readFrames(
             at: cacheDirectory.appendingPathComponent(filename),
             maximumFrameCount: maximumFrameCount
         )
         let now = Date.now
-        let directoryName = key.directoryName
         if now.timeIntervalSince(manifest.lastAccess) >= Self.accessPersistenceInterval {
             manifest.lastAccess = now
             try writeManifest(manifest, to: cacheDirectory)
@@ -564,7 +566,7 @@ actor EnhancedFrameDiskCache {
         for key: EnhancedFrameCacheKey
     ) async throws -> EnhancedFrameCacheDecodedChunk? {
         guard let manifest = try completedManifest(for: key), manifest.key == key,
-              let chunk = manifest.chunks.first(where: { $0.chunkIndex == chunkIndex }) else {
+              let chunk = encodedChunk(for: chunkIndex, in: manifest.chunks) else {
             return nil
         }
         let frames: [VTFrame]
@@ -582,7 +584,7 @@ actor EnhancedFrameDiskCache {
         return EnhancedFrameCacheDecodedChunk(
             metadata: chunk,
             frames: frames,
-            sourceGroupCount: sourceGroupCount(in: manifest, for: chunkIndex)
+            sourceGroupCount: chunk.sourceGroupCount
         )
     }
 
@@ -592,7 +594,7 @@ actor EnhancedFrameDiskCache {
         consumeFrame: @escaping @Sendable (VTFrame) async throws -> Void
     ) async throws -> Int? {
         guard let manifest = try completedManifest(for: key), manifest.key == key,
-              let chunk = manifest.chunks.first(where: { $0.chunkIndex == chunkIndex }) else {
+              let chunk = encodedChunk(for: chunkIndex, in: manifest.chunks) else {
             return nil
         }
         do {
@@ -607,11 +609,7 @@ actor EnhancedFrameDiskCache {
             try? invalidateCache(for: key)
             throw error
         }
-        return sourceGroupCount(in: manifest, for: chunkIndex)
-    }
-
-    private func sourceGroupCount(in manifest: Manifest, for chunkIndex: Int) -> Int {
-        manifest.chunks.first(where: { $0.chunkIndex == chunkIndex })?.sourceGroupCount ?? 0
+        return chunk.sourceGroupCount
     }
 
     private func sourceGroupCountForNewlyFinishedChunk(_ chunkIndex: Int) -> Int {
@@ -749,11 +747,12 @@ actor EnhancedFrameDiskCache {
     }
 
     func groupIndex(atOrAfter presentationTime: CMTime, for key: EnhancedFrameCacheKey) throws -> Int? {
-        guard let manifest = try completedManifest(for: key), manifest.key == key else { return nil }
+        let directoryName = key.directoryName
+        guard let manifest = try completedManifest(for: key, directoryName: directoryName), manifest.key == key else { return nil }
         guard presentationTime.isValid, presentationTime.isNumeric else {
             return manifest.groups.first?.groupIndex
         }
-        if orderedTimelineKeys.contains(key.directoryName) {
+        if orderedTimelineKeys.contains(directoryName) {
             let index = lowerBound(for: presentationTime, in: manifest.groups)
             return manifest.groups.indices.contains(index) ? manifest.groups[index].groupIndex : manifest.groups.last?.groupIndex
         }
@@ -763,9 +762,10 @@ actor EnhancedFrameDiskCache {
     }
 
     func groupIndex(closestTo presentationTime: CMTime, for key: EnhancedFrameCacheKey) throws -> Int? {
-        guard let manifest = try completedManifest(for: key), manifest.key == key else { return nil }
+        let directoryName = key.directoryName
+        guard let manifest = try completedManifest(for: key, directoryName: directoryName), manifest.key == key else { return nil }
         guard presentationTime.isValid, presentationTime.isNumeric else { return nil }
-        if orderedTimelineKeys.contains(key.directoryName), !manifest.groups.isEmpty {
+        if orderedTimelineKeys.contains(directoryName), !manifest.groups.isEmpty {
             let index = lowerBound(for: presentationTime, in: manifest.groups)
             if index == 0 { return manifest.groups[0].groupIndex }
             if index == manifest.groups.count { return manifest.groups[index - 1].groupIndex }
@@ -809,6 +809,26 @@ actor EnhancedFrameDiskCache {
         return groups[low]
     }
 
+    private func encodedChunk(
+        for chunkIndex: Int,
+        in chunks: [EnhancedFrameCacheEncodedChunk]
+    ) -> EnhancedFrameCacheEncodedChunk? {
+        var low = 0
+        var high = chunks.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if chunks[middle].chunkIndex < chunkIndex {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        guard chunks.indices.contains(low), chunks[low].chunkIndex == chunkIndex else {
+            return nil
+        }
+        return chunks[low]
+    }
+
     private func lowerBound(for time: CMTime, in groups: [GroupEntry]) -> Int {
         var low = 0
         var high = groups.count
@@ -824,20 +844,26 @@ actor EnhancedFrameDiskCache {
     }
 
     private func directory(for key: EnhancedFrameCacheKey) -> URL {
-        rootDirectory.appendingPathComponent(key.directoryName, isDirectory: true)
+        directory(named: key.directoryName)
     }
 
     private func completedManifest(for key: EnhancedFrameCacheKey) throws -> Manifest? {
-        guard !invalidatedCacheDirectories.contains(key.directoryName) else { return nil }
-        try recoverReplacedDirectory(for: key)
-        let directoryName = key.directoryName
+        try completedManifest(for: key, directoryName: key.directoryName)
+    }
+
+    private func completedManifest(
+        for key: EnhancedFrameCacheKey,
+        directoryName: String
+    ) throws -> Manifest? {
+        guard !invalidatedCacheDirectories.contains(directoryName) else { return nil }
+        try recoverReplacedDirectory(named: directoryName)
         if let manifest = completedManifests[directoryName] {
             return manifest
         }
-        guard let manifest = try loadManifest(at: directory(for: key)), manifest.key == key else {
+        let cacheDirectory = directory(named: directoryName)
+        guard let manifest = try loadManifest(at: cacheDirectory), manifest.key == key else {
             return nil
         }
-        let cacheDirectory = directory(for: key)
         let chunkIndices = Set(manifest.chunks.map(\.chunkIndex))
         var groupsPerChunk: [Int: Int] = [:]
         let groupReferencesAreValid = manifest.groups.allSatisfy { group in
@@ -862,6 +888,10 @@ actor EnhancedFrameDiskCache {
         completedManifests[directoryName] = manifest
         updateTimelineOrdering(for: manifest)
         return manifest
+    }
+
+    private func directory(named directoryName: String) -> URL {
+        rootDirectory.appendingPathComponent(directoryName, isDirectory: true)
     }
 
     private func status(
@@ -964,8 +994,12 @@ actor EnhancedFrameDiskCache {
     }
 
     private func recoverReplacedDirectory(for key: EnhancedFrameCacheKey) throws {
-        let completed = directory(for: key)
-        let replaced = rootDirectory.appendingPathComponent("\(key.directoryName).replaced", isDirectory: true)
+        try recoverReplacedDirectory(named: key.directoryName)
+    }
+
+    private func recoverReplacedDirectory(named directoryName: String) throws {
+        let completed = directory(named: directoryName)
+        let replaced = rootDirectory.appendingPathComponent("\(directoryName).replaced", isDirectory: true)
         let hasCompleted = fileManager.fileExists(atPath: completed.path)
         let hasReplaced = fileManager.fileExists(atPath: replaced.path)
         guard hasReplaced else { return }
