@@ -166,9 +166,6 @@ struct VTPlayerView: View {
     @AppStorage("VTDefaultHDRColorfulness") var defaultHDRColorfulness = 0.0
     @AppStorage("VTEnhancedFrameCacheMemoryMB") var enhancedFrameCacheMemoryMB = 256
 
-    @State var scrubTime: Double = 0.0
-    @State var isScrubbing: Bool = false
-
     var body: some View {
         Group {
             #if os(iOS)

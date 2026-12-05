@@ -16,6 +16,47 @@ import UniformTypeIdentifiers
 #endif
 
 
+private struct VTPlayerMacPlaybackTimeline: View {
+    let viewModel: VTPlayerViewModel
+    let formatTime: (Double) -> String
+
+    @State private var scrubTime: Double = 0
+    @State private var isScrubbing = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(formatTime(isScrubbing ? scrubTime : viewModel.currentTime))
+                .font(.system(.caption2))
+                .foregroundStyle(.secondary)
+
+            Slider(value: $scrubTime, in: 0...viewModel.duration, onEditingChanged: { editing in
+                isScrubbing = editing
+                if editing {
+                    viewModel.beginScrub()
+                } else {
+                    viewModel.finishScrub(to: scrubTime)
+                }
+            })
+            .labelsHidden()
+            .onChange(of: viewModel.currentTime, initial: true) { _, newValue in
+                if !isScrubbing {
+                    scrubTime = newValue
+                }
+            }
+            .onChange(of: scrubTime) { _, newValue in
+                if isScrubbing {
+                    viewModel.scrub(to: newValue)
+                }
+            }
+
+            Text(formatTime(viewModel.duration))
+                .font(.system(.caption2))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+    }
+}
+
 extension VTPlayerView {
     #if os(macOS)
     func adjustVolume(by amount: Double) {
@@ -54,36 +95,7 @@ extension VTPlayerView {
     @ViewBuilder
     var controlBar: some View {
         VStack(spacing: 10) {
-            // Video Scrubbing Timeline Progress Bar
-            HStack(spacing: 8) {
-                Text(formatTime(isScrubbing ? scrubTime : viewModel.currentTime))
-                    .font(.system(.caption2))
-                    .foregroundStyle(.secondary)
-
-                Slider(value: $scrubTime, in: 0...viewModel.duration, onEditingChanged: { editing in
-                    isScrubbing = editing
-                    if editing {
-                        viewModel.beginScrub()
-                    } else {
-                        viewModel.finishScrub(to: scrubTime)
-                    }
-                })
-                .labelsHidden()
-                .onChange(of: viewModel.currentTime) { _, newValue in
-                    if !isScrubbing {
-                        scrubTime = newValue
-                    }
-                }
-                .onChange(of: scrubTime) { _, newValue in
-                    if isScrubbing {
-                        viewModel.scrub(to: newValue)
-                    }
-}
-                Text(formatTime(viewModel.duration))
-                    .font(.system(.caption2))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 12)
+            VTPlayerMacPlaybackTimeline(viewModel: viewModel, formatTime: formatTime)
 
             HStack(spacing: 10) {
                 playPauseButton
