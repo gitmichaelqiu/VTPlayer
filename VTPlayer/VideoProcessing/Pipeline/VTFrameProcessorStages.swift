@@ -54,15 +54,7 @@ extension VTFrameProcessorCoordinator {
         var currentFrames: [VTFrame] = [frame]
 
         // Process stages in order
-        let orderedStages: [PipelineStage]
-        if temporalFirstForSRInterpolation {
-            orderedStages = [.denoise, .temporal, .spatial, .motionBlur]
-                .filter { stages.keys.contains($0) }
-        } else {
-            orderedStages = PipelineStage.allCases
-                .filter { stages.keys.contains($0) }
-                .sorted()
-        }
+        let orderedStages = processingStageOrder
 
         let canStreamTemporalOutput = onOutput != nil &&
             !(superResolutionLevel == 2 && frameInterpolationLevel == 2 && !temporalFirstForSRInterpolation) &&

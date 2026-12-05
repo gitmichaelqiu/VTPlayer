@@ -165,6 +165,7 @@ public actor VTFrameProcessorCoordinator {
     // MARK: - Pipeline State
 
     var stages: [PipelineStage: StageInstance] = [:]
+    var processingStageOrder: [PipelineStage] = []
     var isSessionActive = false
     var activeProcessCount = 0
     var endRequested = false

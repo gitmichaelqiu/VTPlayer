@@ -90,6 +90,7 @@ extension VTFrameProcessorCoordinator {
         self.outputHistory.removeAll()
         self.upscaledFrameHistory.removeAll()
         self.stages.removeAll()
+        self.processingStageOrder.removeAll(keepingCapacity: true)
         self.temporalFirstForSRInterpolation = false
         self.sourceExtendedPixelsRight = 0
         self.sourceExtendedPixelsBottom = 0
@@ -405,6 +406,13 @@ extension VTFrameProcessorCoordinator {
             addStage(.motionBlur, processor: proc, pool: pool, outW: currentWidth, outH: currentHeight)
         }
 
+        // Stage membership is fixed for the session, so prepare its processing order once.
+        // In the standard path, allCases already follows PipelineStage's raw-value order.
+        let stageOrder = temporalFirstForSRInterpolation
+            ? [PipelineStage.denoise, .temporal, .spatial, .motionBlur]
+            : PipelineStage.allCases
+        self.processingStageOrder = stageOrder.filter { stages[$0] != nil }
+
         self.targetWidth = currentWidth
         self.targetHeight = currentHeight
 
@@ -443,6 +451,7 @@ extension VTFrameProcessorCoordinator {
             instance.processor.endSession()
         }
         stages.removeAll()
+        processingStageOrder.removeAll(keepingCapacity: true)
 
         if let proc2 = secondSpatialProcessor {
             proc2.endSession()
