@@ -9,6 +9,7 @@ final class SRFIPathComparisonTests: XCTestCase {
         let video: String
         let width: Int
         let height: Int
+        let superResolutionScale: Float?
         let startSeconds: Double
         let frameCount: Int
         let outputDirectory: String
@@ -31,9 +32,21 @@ final class SRFIPathComparisonTests: XCTestCase {
         let config = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: configURL))
         XCTAssertGreaterThan(config.frameCount, 1)
         guard config.frameCount > 1 else { return }
+        let superResolutionScale = config.superResolutionScale ?? 2
+        let outputWidth = Int((Double(config.width) * Double(superResolutionScale)).rounded())
+        let outputHeight = Int((Double(config.height) * Double(superResolutionScale)).rounded())
+        guard VTFrameProcessorCoordinator.isLowLatencySuperResolutionSupported(
+                  width: config.width,
+                  height: config.height,
+                  scale: superResolutionScale
+              ),
+              VTFrameProcessorCoordinator.isFrameInterpolationSupported(width: config.width, height: config.height),
+              VTFrameProcessorCoordinator.isFrameInterpolationSupported(width: outputWidth, height: outputHeight) else {
+            throw XCTSkip("The configured SR/FI path is unavailable on this Mac.")
+        }
 
         let processor = VTFrameProcessorCoordinator(
-            superResolutionLevel: 2,
+            superResolutionLevel: superResolutionScale,
             frameInterpolationLevel: 2,
             preferSequentialSRFI: true
         )
@@ -72,11 +85,11 @@ final class SRFIPathComparisonTests: XCTestCase {
                 let sorted = durations.sorted()
                 let mean = durations.reduce(0, +) / Double(durations.count)
                 let p95 = sorted[Int(Double(sorted.count - 1) * 0.95)]
-                print("SRFI_COMPARISON order=\(spatialFirst ? "spatial-first" : "temporal-first") samples=\(durations.count) meanMs=\(mean * 1000) p95Ms=\(p95 * 1000)")
+                print("SRFI_COMPARISON order=\(spatialFirst ? "spatial-first" : "temporal-first") scale=\(superResolutionScale)x samples=\(durations.count) meanMs=\(mean * 1000) p95Ms=\(p95 * 1000)")
             }
             let output = try XCTUnwrap(interpolatedFrame)
-            XCTAssertEqual(CVPixelBufferGetWidth(output.buffer), config.width * 2)
-            XCTAssertEqual(CVPixelBufferGetHeight(output.buffer), config.height * 2)
+            XCTAssertEqual(CVPixelBufferGetWidth(output.buffer), outputWidth)
+            XCTAssertEqual(CVPixelBufferGetHeight(output.buffer), outputHeight)
             let directory = URL(fileURLWithPath: config.outputDirectory, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let image = CIImage(cvPixelBuffer: output.buffer)

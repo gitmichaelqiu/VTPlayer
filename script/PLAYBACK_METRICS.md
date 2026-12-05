@@ -17,10 +17,10 @@ The playback clock offset compares the enhanced audio transport time to the most
 
 ## SR and interpolation order
 
-The opt-in macOS Debug tests compare temporal-first and spatial-first processing on the same frames. Create `tmp/srfi-comparison.json` with the source dimensions and a writable output directory:
+The opt-in macOS Debug tests compare temporal-first and spatial-first processing on the same frames. They skip when the configured VideoToolbox path is unsupported. `superResolutionScale` is optional and defaults to 2; choose a scale supported by the Mac and clip. Create `tmp/srfi-comparison.json` with the source dimensions and a writable output directory:
 
 ```json
-{"video":"/absolute/path/to/video.mp4","width":640,"height":360,"startSeconds":0,"frameCount":101,"outputDirectory":"/absolute/path/to/VTPlayer/tmp/srfi-output"}
+{"video":"/absolute/path/to/video.mp4","width":640,"height":360,"superResolutionScale":1.5,"startSeconds":0,"frameCount":101,"outputDirectory":"/absolute/path/to/VTPlayer/tmp/srfi-output"}
 ```
 
 Run `xcodebuild -project VTPlayer.xcodeproj -scheme VTPlayer -configuration Debug -sdk macosx -destination 'platform=macOS' test -only-testing:VTPlayerTests/SRFIPathComparisonTests CODE_SIGNING_ALLOWED=NO`. Each test reports mean and p95 processing time and saves an interpolated midpoint PNG. VideoToolbox may reject an order for particular dimensions or devices, including after a session starts. These tests do not measure decoding, on-screen presentation, audio synchronization, power, or sustained playback. Remove the JSON file to skip the tests in normal test runs.
