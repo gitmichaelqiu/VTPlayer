@@ -134,7 +134,12 @@ extension VTPlayerViewModel {
             hitRate
         )
         NSLog(
-            "CACHE-PRESENTATION: dequeues5s=%d starved5s=%d sampledOut5s=%d lateInterpDrops5s=%d",
+            "CACHE-PRESENTATION: queueFrames=%d queueBytes=%d byteCapacity=%d frameCapacity=%d capacityWaiters=%d dequeues5s=%d starved5s=%d sampledOut5s=%d lateInterpDrops5s=%d",
+            queue.frameCount,
+            queue.byteUsage,
+            queue.byteCapacity,
+            queue.frameCapacity,
+            queue.capacityWaiterCount,
             queue.dequeueAttempts,
             queue.starvationCount,
             queue.intentionallySampledOutFrames,
@@ -564,6 +569,9 @@ extension VTPlayerViewModel {
             var queueDequeueAttempts = 0
             var queueStarvationCount = 0
             var queueLateInterpolatedDrops = 0
+            var queueByteCapacity = 0
+            var queueFrameCapacity = 0
+            var queueCapacityWaiterCount = 0
             func snapshotMemoryCache() {
                 self.lockCache {
                     if self.processedFrameCacheStart < self.processedFrameCache.count {
@@ -578,6 +586,9 @@ extension VTPlayerViewModel {
                 let queueSnapshot = presentationQueue.snapshot(consumeActivity: true)
                 cacheCount = queueSnapshot.frameCount
                 cacheBytes = queueSnapshot.byteUsage
+                queueByteCapacity = queueSnapshot.byteCapacity
+                queueFrameCapacity = queueSnapshot.frameCapacity
+                queueCapacityWaiterCount = queueSnapshot.capacityWaiterCount
                 queueNextPresentationSeconds = queueSnapshot.nextPresentationSeconds
                 producedFramesCount += queueSnapshot.enqueuedFrames
                 enhancedCacheHitGroupCount += queueSnapshot.cacheHitGroups
@@ -641,7 +652,7 @@ extension VTPlayerViewModel {
                 let hitRateString = String(format: "%.1f", hitRate)
                 NSLog("CACHE: mode=\(cacheMode.rawValue) coverage=\(enhancedCacheCoveragePercent)% hits5s=\(cacheHits) misses5s=\(cacheMisses) hitRate=\(hitRateString)")
                 if cacheMode == .full {
-                    NSLog("CACHE-PRESENTATION: dequeues5s=\(queueDequeueAttempts) starved5s=\(queueStarvationCount) sampledOut5s=\(intentionallySampledOutFrames) lateInterpDrops5s=\(queueLateInterpolatedDrops)")
+                    NSLog("CACHE-PRESENTATION: queueFrames=\(cacheCount) queueBytes=\(cacheBytes) byteCapacity=\(queueByteCapacity) frameCapacity=\(queueFrameCapacity) capacityWaiters=\(queueCapacityWaiterCount) dequeues5s=\(queueDequeueAttempts) starved5s=\(queueStarvationCount) sampledOut5s=\(intentionallySampledOutFrames) lateInterpDrops5s=\(queueLateInterpolatedDrops)")
                 }
             }
             if fiProcessingSampleCount > 0 {

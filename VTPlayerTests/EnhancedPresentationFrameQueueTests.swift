@@ -19,6 +19,21 @@ final class EnhancedPresentationFrameQueueTests: XCTestCase {
         XCTAssertEqual(queue.snapshot().frameCount, 1)
     }
 
+    func testQueueSnapshotIncludesOccupancyAndCapacity() throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 4096, capacityFrames: 2, generation: 1)
+        let frame = try makeFrame(time: .zero, interpolated: false)
+        let expectedBytes = CVPixelBufferGetDataSize(frame.buffer)
+
+        XCTAssertEqual(queue.enqueue(frame, generation: 1), .enqueued)
+
+        let snapshot = queue.snapshot()
+        XCTAssertEqual(snapshot.frameCount, 1)
+        XCTAssertEqual(snapshot.byteUsage, expectedBytes)
+        XCTAssertEqual(snapshot.byteCapacity, 4096)
+        XCTAssertEqual(snapshot.frameCapacity, 2)
+        XCTAssertEqual(snapshot.capacityWaiterCount, 0)
+    }
+
     func testOnlyStatelessSpatialPipelineSkipsWarmupProcessing() {
         var configuration = AppliedPipelineConfiguration.disabled
         configuration.superResolutionLevel = 2
@@ -366,11 +381,13 @@ final class EnhancedPresentationFrameQueueTests: XCTestCase {
 
         let waiter = Task { try await queue.waitForCapacity(for: second, generation: 1, epoch: epoch) }
         await waitForCapacityWaiters(1, on: queue)
+        XCTAssertEqual(queue.snapshot().capacityWaiterCount, 1)
         _ = queue.dequeueNewestDue(at: 1, after: .negativeInfinity, catchesUpInterpolation: true)
 
         let hasCapacity = try await waiter.value
         XCTAssertTrue(hasCapacity)
         XCTAssertEqual(queue.pendingCapacityWaiterCountForTesting(), 0)
+        XCTAssertEqual(queue.snapshot().capacityWaiterCount, 0)
     }
 
     func testCapacityWaitWakesWhenOnlyStaleFramesAreDequeued() async throws {

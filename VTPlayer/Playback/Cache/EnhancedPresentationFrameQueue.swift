@@ -6,6 +6,9 @@ import Synchronization
 nonisolated struct EnhancedPresentationQueueSnapshot: Sendable {
     let frameCount: Int
     let byteUsage: Int
+    let byteCapacity: Int
+    let frameCapacity: Int
+    let capacityWaiterCount: Int
     let nextPresentationSeconds: Double?
     let enqueuedFrames: Int
     let cacheHitGroups: Int
@@ -331,6 +334,9 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
             let snapshot = EnhancedPresentationQueueSnapshot(
                 frameCount: state.frames.count - state.startIndex,
                 byteUsage: state.queuedByteUsage,
+                byteCapacity: capacityBytes,
+                frameCapacity: capacityFrames,
+                capacityWaiterCount: state.capacityWaiters.count,
                 nextPresentationSeconds: state.startIndex < state.frames.count
                     ? CMTimeGetSeconds(state.frames[state.startIndex].presentationTimeStamp)
                     : nil,
