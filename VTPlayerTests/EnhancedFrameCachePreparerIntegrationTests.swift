@@ -191,10 +191,24 @@ final class EnhancedFrameCachePreparerIntegrationTests: XCTestCase {
             configuration: configuration,
             totalGroupCount: groupCount
         )
+        let p50Milliseconds = benchmark.p50GroupSeconds * 1_000
+        let p95Milliseconds = benchmark.p95GroupSeconds * 1_000
+        let estimatedFullCoverageBytes = benchmark.averageOutputBytesPerGroup * Int64(groupCount)
+        print(
+            "SPARSE_CACHE_BENCHMARK: source=1280x720 sourceFPS=\(sourceRate) SR=1.5 FI=2 " +
+            "sampleTarget=60 " +
+            "p50GroupMs=\(p50Milliseconds) p95GroupMs=\(p95Milliseconds) " +
+            "realTimeBudget=\(benchmark.meetsRealTimeProcessingBudget) " +
+            "outputBufferBytesPerGroup=\(benchmark.averageOutputBytesPerGroup) " +
+            "estimatedFullCoverageOutputBytes=\(estimatedFullCoverageBytes) " +
+            "mode=\(plan.mode.rawValue) coveragePercent=\(plan.coveragePercent) " +
+            "cachedGroups=\(plan.cachedGroupCount) totalGroups=\(groupCount)"
+        )
         guard plan.mode == .sparse else {
             throw XCTSkip("This machine does not require sparse caching for the fixture.")
         }
 
+        let preparationStart = DispatchTime.now().uptimeNanoseconds
         let result = try await preparer.prepareCache(
             url: url,
             width: 1280,
@@ -210,6 +224,7 @@ final class EnhancedFrameCachePreparerIntegrationTests: XCTestCase {
             estimatedRequiredBytes: Int64(Double(benchmark.averageOutputBytesPerGroup * Int64(groupCount)) * 1.2),
             benchmark: benchmark
         ) { _, _ in }
+        let preparationMilliseconds = Double(DispatchTime.now().uptimeNanoseconds - preparationStart) / 1_000_000
         XCTAssertEqual(result.mode, .sparse)
         XCTAssertFalse(result.status.availableGroupIndices.isEmpty)
 
@@ -219,5 +234,27 @@ final class EnhancedFrameCachePreparerIntegrationTests: XCTestCase {
         let frames = try XCTUnwrap(cachedFrames)
         XCTAssertFalse(frames.isEmpty)
         XCTAssertTrue(frames.allSatisfy { $0.presentationTimeStamp.isValid })
+        let diskBytes = try cacheFileBytes(at: directory)
+        print(
+            "SPARSE_CACHE_PREPARATION: elapsedMs=\(preparationMilliseconds) " +
+            "diskBytes=\(diskBytes) cachedGroups=\(result.status.availableGroupIndices.count) " +
+            "readBackFrames=\(frames.count)"
+        )
+    }
+
+    private func cacheFileBytes(at directory: URL) throws -> Int64 {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        let enumerator = FileManager.default.enumerator(
+            at: directory,
+            includingPropertiesForKeys: Array(keys)
+        )
+        var totalBytes: Int64 = 0
+        while let url = enumerator?.nextObject() as? URL {
+            let values = try url.resourceValues(forKeys: keys)
+            if values.isRegularFile == true {
+                totalBytes += Int64(values.fileSize ?? 0)
+            }
+        }
+        return totalBytes
     }
 }
