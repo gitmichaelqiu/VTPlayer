@@ -706,6 +706,7 @@ extension VTPlayerViewModel {
                         }
                         handledGeneration = request.generation
                         presentationQueue.reset(generation: handledGeneration)
+                        let queueEpoch = presentationQueue.currentEpoch()
                         let startTime = request.presentationTime
                         guard let chunkIndices = try? await diskCache.encodedChunkIndices(
                             atOrAfter: startTime,
@@ -747,7 +748,11 @@ extension VTPlayerViewModel {
                                         ) >= 0 else {
                                             return
                                         }
-                                        switch presentationQueue.enqueue(frame, generation: chunkGeneration) {
+                                        switch presentationQueue.enqueue(
+                                            frame,
+                                            generation: chunkGeneration,
+                                            epoch: queueEpoch
+                                        ) {
                                         case .enqueued:
                                             if presentationQueue.claimPrerollNotification(
                                                 generation: chunkGeneration,
@@ -769,7 +774,13 @@ extension VTPlayerViewModel {
                                             }
                                             return
                                         case .capacityExceeded:
-                                            try await Task.sleep(nanoseconds: 2_000_000)
+                                            guard try await presentationQueue.waitForCapacity(
+                                                for: frame,
+                                                generation: chunkGeneration,
+                                                epoch: queueEpoch
+                                            ) else {
+                                                throw CancellationError()
+                                            }
                                         case .rejected:
                                             throw CancellationError()
                                         }

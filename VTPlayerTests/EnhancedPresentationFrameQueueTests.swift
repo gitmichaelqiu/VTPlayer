@@ -298,6 +298,142 @@ final class EnhancedPresentationFrameQueueTests: XCTestCase {
         )
     }
 
+    func testCapacityWaitReturnsWhenSpaceWasFreedBeforeRegistration() async throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 1, generation: 1)
+        let first = try makeFrame(time: .zero, interpolated: false)
+        let second = try makeFrame(time: CMTime(value: 1, timescale: 120), interpolated: true)
+        let epoch = queue.currentEpoch()
+        XCTAssertEqual(queue.enqueue(first, generation: 1, epoch: epoch), .enqueued)
+        XCTAssertEqual(queue.enqueue(second, generation: 1, epoch: epoch), .capacityExceeded)
+        _ = queue.dequeueNewestDue(at: 1, after: .negativeInfinity, catchesUpInterpolation: true)
+
+        let hasCapacity = try await queue.waitForCapacity(for: second, generation: 1, epoch: epoch)
+        XCTAssertTrue(hasCapacity)
+        XCTAssertEqual(queue.enqueue(second, generation: 1, epoch: epoch), .enqueued)
+    }
+
+    func testCapacityWaitWakesWhenDequeueReleasesFrameCapacity() async throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 1, generation: 1)
+        let first = try makeFrame(time: .zero, interpolated: false)
+        let second = try makeFrame(time: CMTime(value: 1, timescale: 120), interpolated: true)
+        let epoch = queue.currentEpoch()
+        XCTAssertEqual(queue.enqueue(first, generation: 1, epoch: epoch), .enqueued)
+        XCTAssertEqual(queue.enqueue(second, generation: 1, epoch: epoch), .capacityExceeded)
+
+        let waiter = Task { try await queue.waitForCapacity(for: second, generation: 1, epoch: epoch) }
+        await waitForCapacityWaiters(1, on: queue)
+        _ = queue.dequeueNewestDue(at: 1, after: .negativeInfinity, catchesUpInterpolation: true)
+
+        let hasCapacity = try await waiter.value
+        XCTAssertTrue(hasCapacity)
+        XCTAssertEqual(queue.pendingCapacityWaiterCountForTesting(), 0)
+    }
+
+    func testCapacityWaitWakesWhenOnlyStaleFramesAreDequeued() async throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 1, generation: 1)
+        let stale = try makeFrame(time: .zero, interpolated: false)
+        let next = try makeFrame(time: CMTime(value: 1, timescale: 120), interpolated: true)
+        let epoch = queue.currentEpoch()
+        XCTAssertEqual(queue.enqueue(stale, generation: 1, epoch: epoch), .enqueued)
+        XCTAssertEqual(queue.enqueue(next, generation: 1, epoch: epoch), .capacityExceeded)
+
+        let waiter = Task { try await queue.waitForCapacity(for: next, generation: 1, epoch: epoch) }
+        await waitForCapacityWaiters(1, on: queue)
+        let selection = queue.dequeueNewestDue(
+            at: 0,
+            after: CMTime(seconds: 1, preferredTimescale: 600),
+            catchesUpInterpolation: true
+        )
+
+        XCTAssertNil(selection)
+        let hasCapacity = try await waiter.value
+        XCTAssertTrue(hasCapacity)
+    }
+
+    func testCapacityWaitHonorsFrameByteLimit() async throws {
+        let first = try makeFrame(time: .zero, interpolated: false)
+        let next = try makeFrame(time: CMTime(value: 1, timescale: 120), interpolated: true)
+        let frameBytes = CVPixelBufferGetDataSize(first.buffer)
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: frameBytes, capacityFrames: 4, generation: 1)
+        let epoch = queue.currentEpoch()
+        XCTAssertEqual(queue.enqueue(first, generation: 1, epoch: epoch), .enqueued)
+        XCTAssertEqual(queue.enqueue(next, generation: 1, epoch: epoch), .capacityExceeded)
+
+        let waiter = Task { try await queue.waitForCapacity(for: next, generation: 1, epoch: epoch) }
+        await waitForCapacityWaiters(1, on: queue)
+        _ = queue.dequeueNewestDue(at: 1, after: .negativeInfinity, catchesUpInterpolation: true)
+
+        let hasCapacity = try await waiter.value
+        XCTAssertTrue(hasCapacity)
+    }
+
+    func testCapacityWaitIsReleasedByResetEvenWhenGenerationIsUnchanged() async throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 1, generation: 1)
+        let first = try makeFrame(time: .zero, interpolated: false)
+        let next = try makeFrame(time: CMTime(value: 1, timescale: 120), interpolated: true)
+        let epoch = queue.currentEpoch()
+        XCTAssertEqual(queue.enqueue(first, generation: 1, epoch: epoch), .enqueued)
+        let waiter = Task { try await queue.waitForCapacity(for: next, generation: 1, epoch: epoch) }
+        await waitForCapacityWaiters(1, on: queue)
+
+        queue.reset(generation: 1)
+
+        let hasCapacity = try await waiter.value
+        XCTAssertFalse(hasCapacity)
+        XCTAssertNotEqual(queue.currentEpoch(), epoch)
+    }
+
+    func testCapacityWaitCanBeCancelledWithoutQueueActivity() async throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 1, generation: 1)
+        let first = try makeFrame(time: .zero, interpolated: false)
+        let next = try makeFrame(time: CMTime(value: 1, timescale: 120), interpolated: true)
+        let epoch = queue.currentEpoch()
+        XCTAssertEqual(queue.enqueue(first, generation: 1, epoch: epoch), .enqueued)
+        let waiter = Task { try await queue.waitForCapacity(for: next, generation: 1, epoch: epoch) }
+        await waitForCapacityWaiters(1, on: queue)
+
+        waiter.cancel()
+
+        do {
+            _ = try await waiter.value
+            XCTFail("A cancelled capacity waiter should throw CancellationError.")
+        } catch is CancellationError {
+            XCTAssertEqual(queue.pendingCapacityWaiterCountForTesting(), 0)
+        }
+    }
+
+    func testCapacityWaitWakesEveryConcurrentWaiter() async throws {
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: 1_000_000, capacityFrames: 1, generation: 1)
+        let first = try makeFrame(time: .zero, interpolated: false)
+        let next = try makeFrame(time: CMTime(value: 1, timescale: 120), interpolated: true)
+        let epoch = queue.currentEpoch()
+        XCTAssertEqual(queue.enqueue(first, generation: 1, epoch: epoch), .enqueued)
+        let firstWaiter = Task { try await queue.waitForCapacity(for: next, generation: 1, epoch: epoch) }
+        let secondWaiter = Task { try await queue.waitForCapacity(for: next, generation: 1, epoch: epoch) }
+        await waitForCapacityWaiters(2, on: queue)
+
+        _ = queue.dequeueNewestDue(at: 1, after: .negativeInfinity, catchesUpInterpolation: true)
+
+        let firstHasCapacity = try await firstWaiter.value
+        let secondHasCapacity = try await secondWaiter.value
+        XCTAssertTrue(firstHasCapacity)
+        XCTAssertTrue(secondHasCapacity)
+        XCTAssertEqual(queue.pendingCapacityWaiterCountForTesting(), 0)
+    }
+
+    func testCapacityWaitRejectsFramesThatCanNeverFit() async throws {
+        let frame = try makeFrame(time: .zero, interpolated: false)
+        let bytes = CVPixelBufferGetDataSize(frame.buffer)
+        let queue = EnhancedPresentationFrameQueue(capacityBytes: bytes - 1, capacityFrames: 1, generation: 1)
+
+        do {
+            _ = try await queue.waitForCapacity(for: frame, generation: 1, epoch: queue.currentEpoch())
+            XCTFail("An oversized frame must not wait forever for capacity.")
+        } catch EnhancedPresentationQueueWaitError.frameCannotFit {
+            XCTAssertEqual(queue.pendingCapacityWaiterCountForTesting(), 0)
+        }
+    }
+
     func testQueueSnapshotSeparatesSamplingStarvationAndLateDrops() throws {
         let queue = EnhancedPresentationFrameQueue(
             capacityBytes: 1_000_000,
@@ -371,5 +507,13 @@ final class EnhancedPresentationFrameQueueTests: XCTestCase {
             presentationTimeStamp: time,
             isInterpolated: interpolated
         )
+    }
+
+    private func waitForCapacityWaiters(_ count: Int, on queue: EnhancedPresentationFrameQueue) async {
+        for _ in 0..<1_000 {
+            if queue.pendingCapacityWaiterCountForTesting() == count { return }
+            await Task.yield()
+        }
+        XCTFail("Expected \(count) capacity waiter(s) to register.")
     }
 }

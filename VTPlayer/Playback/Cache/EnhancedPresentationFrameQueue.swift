@@ -32,6 +32,7 @@ nonisolated private struct EnhancedPresentationFrameQueueState: Sendable {
     var queuedByteUsage = 0
     var generation: UInt64
     var epoch: UInt64 = 0
+    var capacityWaiters: [UUID: EnhancedPresentationQueueCapacityWaiter] = [:]
     var enqueuedFrames = 0
     var cacheHitGroups = 0
     var intentionallySampledOutFrames = 0
@@ -39,6 +40,17 @@ nonisolated private struct EnhancedPresentationFrameQueueState: Sendable {
     var starvationCount = 0
     var lateInterpolatedDrops = 0
     var didNotifyPreroll = false
+}
+
+nonisolated private struct EnhancedPresentationQueueCapacityWaiter: @unchecked Sendable {
+    let generation: UInt64
+    let epoch: UInt64
+    let requiredBytes: Int
+    let continuation: CheckedContinuation<Bool, any Error>
+}
+
+nonisolated enum EnhancedPresentationQueueWaitError: Error {
+    case frameCannotFit
 }
 
 nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
@@ -53,12 +65,14 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
     }
 
     func reset(generation: UInt64) {
-        state.withLock { state in
+        let invalidatedWaiters = state.withLock { state in
             state.frames.removeAll(keepingCapacity: true)
             state.startIndex = 0
             state.queuedByteUsage = 0
             state.generation = generation
             state.epoch &+= 1
+            let waiters = Array(state.capacityWaiters.values)
+            state.capacityWaiters.removeAll(keepingCapacity: true)
             state.enqueuedFrames = 0
             state.cacheHitGroups = 0
             state.intentionallySampledOutFrames = 0
@@ -66,6 +80,10 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
             state.starvationCount = 0
             state.lateInterpolatedDrops = 0
             state.didNotifyPreroll = false
+            return waiters
+        }
+        for waiter in invalidatedWaiters {
+            waiter.continuation.resume(returning: false)
         }
     }
 
@@ -87,6 +105,52 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
 
     func currentEpoch() -> UInt64 {
         state.withLock { $0.epoch }
+    }
+
+    func waitForCapacity(
+        for frame: VTFrame,
+        generation: UInt64,
+        epoch: UInt64
+    ) async throws -> Bool {
+        let requiredBytes = CVPixelBufferGetDataSize(frame.buffer)
+        guard capacityFrames > 0, requiredBytes <= capacityBytes else {
+            throw EnhancedPresentationQueueWaitError.frameCannotFit
+        }
+        try Task.checkCancellation()
+
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, any Error>) in
+                let immediateResult = state.withLock { state -> Result<Bool, any Error>? in
+                    if Task.isCancelled {
+                        return .failure(CancellationError())
+                    }
+                    guard state.generation == generation, state.epoch == epoch else {
+                        return .success(false)
+                    }
+                    if hasCapacity(requiredBytes: requiredBytes, in: state) {
+                        return .success(true)
+                    }
+                    state.capacityWaiters[waiterID] = EnhancedPresentationQueueCapacityWaiter(
+                        generation: generation,
+                        epoch: epoch,
+                        requiredBytes: requiredBytes,
+                        continuation: continuation
+                    )
+                    return nil
+                }
+                if let immediateResult {
+                    continuation.resume(with: immediateResult)
+                }
+            }
+        } onCancel: {
+            let waiter = self.state.withLock { $0.capacityWaiters.removeValue(forKey: waiterID) }
+            waiter?.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    func pendingCapacityWaiterCountForTesting() -> Int {
+        state.withLock { $0.capacityWaiters.count }
     }
 
     func enqueue(_ frame: VTFrame, generation: UInt64, epoch: UInt64? = nil) -> EnhancedPresentationEnqueueResult {
@@ -158,13 +222,17 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
         after lastRenderedPTS: CMTime,
         catchesUpInterpolation: Bool
     ) -> EnhancedPresentationFrameSelection? {
-        state.withLock { state in
+        let outcome = state.withLock { state -> (
+            selection: EnhancedPresentationFrameSelection?,
+            waiters: [(EnhancedPresentationQueueCapacityWaiter, Bool)]
+        ) in
             state.dequeueAttempts += 1
             if state.startIndex >= state.frames.count {
                 state.starvationCount += 1
             }
             var selected: VTFrame?
             var droppedInterpolatedFrames = 0
+            var consumedAnyFrame = false
 
             func consumeNext() {
                 let frame = state.frames[state.startIndex]
@@ -173,6 +241,7 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
                     state.queuedByteUsage - CVPixelBufferGetDataSize(frame.buffer)
                 )
                 state.startIndex += 1
+                consumedAnyFrame = true
             }
 
             while state.startIndex < state.frames.count {
@@ -199,18 +268,25 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
 
             guard let selected else {
                 compactConsumedFrames(&state)
-                return nil
+                let waiters = consumedAnyFrame ? takeReadyCapacityWaiters(in: &state) : []
+                return (nil, waiters)
             }
             if selected.isInterpolated, droppedInterpolatedFrames > 0 {
                 droppedInterpolatedFrames -= 1
             }
             state.lateInterpolatedDrops += droppedInterpolatedFrames
             compactConsumedFrames(&state)
-            return EnhancedPresentationFrameSelection(
+            let selection = EnhancedPresentationFrameSelection(
                 frame: selected,
                 droppedInterpolatedFrames: droppedInterpolatedFrames
             )
+            let waiters = consumedAnyFrame ? takeReadyCapacityWaiters(in: &state) : []
+            return (selection, waiters)
         }
+        for (waiter, hasCapacity) in outcome.waiters {
+            waiter.continuation.resume(returning: hasCapacity)
+        }
+        return outcome.selection
     }
 
     func snapshot(consumeActivity: Bool = false) -> EnhancedPresentationQueueSnapshot {
@@ -247,6 +323,26 @@ nonisolated final class EnhancedPresentationFrameQueue: @unchecked Sendable {
         }
         state.frames.removeFirst(state.startIndex)
         state.startIndex = 0
+    }
+
+    private func hasCapacity(requiredBytes: Int, in state: EnhancedPresentationFrameQueueState) -> Bool {
+        requiredBytes <= capacityBytes &&
+            state.queuedByteUsage <= capacityBytes - requiredBytes &&
+            state.frames.count - state.startIndex < capacityFrames
+    }
+
+    private func takeReadyCapacityWaiters(
+        in state: inout EnhancedPresentationFrameQueueState
+    ) -> [(EnhancedPresentationQueueCapacityWaiter, Bool)] {
+        let readyIDs = state.capacityWaiters.compactMap { id, waiter in
+            let isStale = waiter.generation != state.generation || waiter.epoch != state.epoch
+            return isStale || hasCapacity(requiredBytes: waiter.requiredBytes, in: state) ? id : nil
+        }
+        return readyIDs.compactMap { id in
+            guard let waiter = state.capacityWaiters.removeValue(forKey: id) else { return nil }
+            let isCurrent = waiter.generation == state.generation && waiter.epoch == state.epoch
+            return (waiter, isCurrent)
+        }
     }
 }
 
