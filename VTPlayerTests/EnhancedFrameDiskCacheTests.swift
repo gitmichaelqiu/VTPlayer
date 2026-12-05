@@ -336,8 +336,15 @@ final class EnhancedFrameDiskCacheTests: XCTestCase {
             chunkIndex: 0,
             preparationIdentifier: preparation
         )
+        let secondFrame = try makeFrame(value: 96, time: secondTime, interpolated: true, width: 64, height: 64)
+        CVBufferSetAttachment(
+            secondFrame.buffer,
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_2020,
+            .shouldPropagate
+        )
         try await cache.appendEncodedFrame(
-            makeFrame(value: 96, time: secondTime, interpolated: true, width: 64, height: 64),
+            secondFrame,
             groupIndex: 1,
             chunkIndex: 0,
             averageBitRate: 2_000_000,
@@ -364,7 +371,23 @@ final class EnhancedFrameDiskCacheTests: XCTestCase {
         XCTAssertTrue(decodedChunk.metadata.startsWithSyncSample)
         XCTAssertFalse(decodedChunk.metadata.allowsFrameReordering)
         XCTAssertEqual(decodedChunk.metadata.maximumKeyFrameInterval, 600)
-        XCTAssertEqual(decodedChunk.metadata.attachmentTable.count, 1)
+        XCTAssertEqual(decodedChunk.metadata.attachmentTable.count, 2)
+        XCTAssertEqual(
+            CVBufferCopyAttachment(
+                decodedChunk.frames[0].buffer,
+                kCVImageBufferColorPrimariesKey,
+                nil
+            ) as? String,
+            kCVImageBufferColorPrimaries_ITU_R_709_2 as String
+        )
+        XCTAssertEqual(
+            CVBufferCopyAttachment(
+                decodedChunk.frames[1].buffer,
+                kCVImageBufferColorPrimariesKey,
+                nil
+            ) as? String,
+            kCVImageBufferColorPrimaries_ITU_R_2020 as String
+        )
         XCTAssertNotNil(CVBufferCopyAttachment(
             decodedChunk.frames[0].buffer,
             kCVImageBufferColorPrimariesKey,

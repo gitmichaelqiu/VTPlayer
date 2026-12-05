@@ -291,6 +291,7 @@ actor EnhancedFrameHEVCChunkWriter {
             throw reader.error ?? EnhancedFrameDiskCacheError.invalidFrameData
         }
 
+        var decodedAttachmentsByIdentifier: [String: (values: [String: Any], colorMetadata: [String: Any])] = [:]
         var frameIndex = 0
         while let sampleBuffer = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
@@ -305,9 +306,28 @@ actor EnhancedFrameHEVCChunkWriter {
                 reader.cancelReading()
                 throw EnhancedFrameDiskCacheError.invalidFrameData
             }
-            let attachmentData = metadata.attachmentIdentifier.flatMap { chunk.attachmentTable[$0] }
-            try applyAttachments(attachmentData, to: imageBuffer)
-            let expectedColorMetadata = Self.colorMetadata(from: attachmentData)
+            let decodedAttachments: [String: Any]?
+            let expectedColorMetadata: [String: Any]
+            if let identifier = metadata.attachmentIdentifier {
+                let decoded: (values: [String: Any], colorMetadata: [String: Any])
+                if let cached = decodedAttachmentsByIdentifier[identifier] {
+                    decoded = cached
+                } else {
+                    guard let data = chunk.attachmentTable[identifier] else {
+                        reader.cancelReading()
+                        throw EnhancedFrameDiskCacheError.invalidFrameData
+                    }
+                    let values = try Self.decodedAttachments(from: data)
+                    decoded = (values, Self.colorMetadata(from: values))
+                    decodedAttachmentsByIdentifier[identifier] = decoded
+                }
+                decodedAttachments = decoded.values
+                expectedColorMetadata = decoded.colorMetadata
+            } else {
+                decodedAttachments = nil
+                expectedColorMetadata = [:]
+            }
+            Self.applyAttachments(decodedAttachments, to: imageBuffer)
             if !expectedColorMetadata.isEmpty {
                 let actualColorMetadata = Self.colorMetadata(from: imageBuffer)
                 let metadataMatches = expectedColorMetadata.allSatisfy { key, expectedValue in
@@ -455,11 +475,15 @@ actor EnhancedFrameHEVCChunkWriter {
         )
     }
 
-    private nonisolated static func applyAttachments(_ data: Data?, to buffer: CVPixelBuffer) throws {
-        guard let data else { return }
+    private nonisolated static func decodedAttachments(from data: Data) throws -> [String: Any] {
         guard let attachments = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
             throw EnhancedFrameDiskCacheError.invalidFrameData
         }
+        return attachments
+    }
+
+    private nonisolated static func applyAttachments(_ attachments: [String: Any]?, to buffer: CVPixelBuffer) {
+        guard let attachments else { return }
         for (key, value) in attachments {
             CVBufferSetAttachment(buffer, key as CFString, value as CFTypeRef, .shouldPropagate)
         }
@@ -474,11 +498,7 @@ actor EnhancedFrameHEVCChunkWriter {
         }
     }
 
-    private nonisolated static func colorMetadata(from data: Data?) -> [String: Any] {
-        guard let data,
-              let attachments = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            return [:]
-        }
+    private nonisolated static func colorMetadata(from attachments: [String: Any]) -> [String: Any] {
         let keys = Set(colorAttachmentKeys().map { $0 as String })
         return attachments.filter { keys.contains($0.key) }
     }

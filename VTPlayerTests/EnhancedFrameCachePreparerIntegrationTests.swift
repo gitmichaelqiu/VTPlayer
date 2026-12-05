@@ -336,11 +336,26 @@ final class EnhancedFrameCachePreparerIntegrationTests: XCTestCase {
         let diskBytes = try cacheFileBytes(at: directory)
         let chunkIndices = try await diskCache.encodedChunkIndices(for: result.key)
         let completed = try await diskCache.completedFullCache(for: result.key, duration: duration)
+        let readbackStart = DispatchTime.now().uptimeNanoseconds
+        var readbackSourceGroupCount = 0
+        for chunkIndex in chunkIndices {
+            guard let sourceGroupCount = try await diskCache.readEncodedChunkStreaming(
+                chunkIndex,
+                for: result.key,
+                consumeFrame: { _ in }
+            ) else {
+                XCTFail("Expected encoded chunk \(chunkIndex) to be readable.")
+                continue
+            }
+            readbackSourceGroupCount += sourceGroupCount
+        }
+        let readbackMilliseconds = Double(DispatchTime.now().uptimeNanoseconds - readbackStart) / 1_000_000
 
         XCTAssertEqual(result.mode, .full)
         XCTAssertFalse(result.status.availableGroupIndices.isEmpty)
         XCTAssertFalse(chunkIndices.isEmpty)
         XCTAssertNotNil(completed)
+        XCTAssertEqual(readbackSourceGroupCount, result.status.availableGroupIndices.count)
         print(
             "FULL_CACHE_HEVC: source=\(config.width)x\(config.height) durationSeconds=\(duration) " +
             "sourceFPS=\(config.sourceFramesPerSecond) outputFPS=\(outputRate) " +
@@ -348,7 +363,8 @@ final class EnhancedFrameCachePreparerIntegrationTests: XCTestCase {
             "prepareMs=\(preparationMilliseconds) estimatedBytes=\(estimatedBytes) " +
             "diskBytes=\(diskBytes) " +
             "estimateActualRatio=\(Double(estimatedBytes) / Double(max(1, diskBytes))) " +
-            "encodedChunks=\(chunkIndices.count) cachedGroups=\(result.status.availableGroupIndices.count)"
+            "encodedChunks=\(chunkIndices.count) cachedGroups=\(result.status.availableGroupIndices.count) " +
+            "readbackMs=\(readbackMilliseconds) readbackGroups=\(readbackSourceGroupCount)"
         )
     }
 
