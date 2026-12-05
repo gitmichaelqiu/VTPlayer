@@ -340,13 +340,8 @@ actor EnhancedFrameDiskCache {
 
         let filename = String(format: "group-%08d.raw", groupIndex)
         let destination = partialDirectory.appendingPathComponent(filename)
-        let temporary = partialDirectory.appendingPathComponent("\(filename).tmp")
         let encoded = try EnhancedFrameRawGroupCodec.encode(frames)
-        try encoded.write(to: temporary, options: .atomic)
-        if fileManager.fileExists(atPath: destination.path) {
-            try fileManager.removeItem(at: destination)
-        }
-        try fileManager.moveItem(at: temporary, to: destination)
+        try encoded.write(to: destination, options: .atomic)
 
         let presentationTime = sourcePresentationTime ?? frames.last?.presentationTimeStamp ?? .zero
         let entry = GroupEntry(
