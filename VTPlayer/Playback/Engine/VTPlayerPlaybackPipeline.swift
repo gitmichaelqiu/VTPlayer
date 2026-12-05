@@ -614,10 +614,7 @@ extension VTPlayerViewModel {
                     let admissionStart = DispatchTime.now()
                     while !Task.isCancelled && gen == self.playbackGeneration &&
                         sourceSeekGeneration.withLock({ $0 }) == self.seekGeneration {
-                        switch presentationQueue.enqueueResult(
-                            contentsOf: [frame],
-                            generation: gen
-                        ) {
+                        switch presentationQueue.enqueue(frame, generation: gen) {
                         case .enqueued:
                             let admissionMilliseconds = Double(
                                 DispatchTime.now().uptimeNanoseconds - admissionStart.uptimeNanoseconds
