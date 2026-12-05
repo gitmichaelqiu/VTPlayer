@@ -2,6 +2,12 @@ import SwiftUI
 import AVFoundation
 import VideoToolbox
 
+enum VTPlayerCapabilityScaleSelection {
+    static func scalesRequiringIndependentProbe(from supportedScales: [Float]) -> [Float] {
+        supportedScales.filter { $0 > 0 && $0 != 2.0 && $0 != 4.0 }
+    }
+}
+
 extension VTPlayerViewModel {
     func setupPlayer(with url: URL) {
         #if os(macOS)
@@ -113,7 +119,10 @@ extension VTPlayerViewModel {
                     ll4SessionSupported = false
                 }
                 var availableSRScales: Set<Float> = []
-                for scale in scales where scale > 0 && scale != 4 {
+                if scales.contains(2.0), ll2SessionSupported {
+                    availableSRScales.insert(2.0)
+                }
+                for scale in VTPlayerCapabilityScaleSelection.scalesRequiringIndependentProbe(from: scales) {
                     if await VTFrameProcessorCoordinator
                         .canStartLowLatencyPipeline(width: width, height: height, scale: scale) {
                         availableSRScales.insert(scale)
