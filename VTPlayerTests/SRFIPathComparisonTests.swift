@@ -53,7 +53,12 @@ final class SRFIPathComparisonTests: XCTestCase {
         if spatialFirst { await processor.selectSpatialFirstForDiagnostics() }
         var sourceIndex = -1
         do {
+            let sessionSetupStart = DispatchTime.now().uptimeNanoseconds
             try await processor.startSession(width: config.width, height: config.height)
+            let sessionSetupMilliseconds = Double(
+                DispatchTime.now().uptimeNanoseconds - sessionSetupStart
+            ) / 1_000_000
+            print("SRFI_COMPARISON sessionSetupMs=\(sessionSetupMilliseconds)")
             let padding = await processor.sourceFramePadding()
             let iterator = VTFrameSequence(
                 url: URL(fileURLWithPath: config.video),

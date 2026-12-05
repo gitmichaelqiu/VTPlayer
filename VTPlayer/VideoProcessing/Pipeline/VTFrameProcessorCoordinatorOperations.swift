@@ -218,15 +218,6 @@ extension VTFrameProcessorCoordinator {
                 // LL SR — 4x cascades two 2x stages; other supported scales
                 // use their native VideoToolbox factor directly.
                 let firstStageScale: Float = superResolutionLevel == 4 ? 2 : superResolutionLevel
-                guard Self.isLowLatencySuperResolutionSupported(
-                    width: currentWidth, height: currentHeight, scale: firstStageScale
-                ) else {
-                    throw NSError(
-                        domain: "VTFrameProcessorCoordinator",
-                        code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "Low Latency SR does not support \(currentWidth)x\(currentHeight) at \(firstStageScale)x on this device"]
-                    )
-                }
                 let config1 = VTLowLatencySuperResolutionScalerConfiguration(
                     frameWidth: currentWidth,
                     frameHeight: currentHeight,
@@ -241,7 +232,19 @@ extension VTFrameProcessorCoordinator {
                     )
                 }
                 let proc1 = VTFrameProcessor()
-                try proc1.startSession(configuration: config1)
+                do {
+                    try proc1.startSession(configuration: config1)
+                } catch {
+                    proc1.endSession()
+                    throw NSError(
+                        domain: "VTFrameProcessorCoordinator",
+                        code: -1,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: "Low Latency SR does not support \(currentWidth)x\(currentHeight) at \(firstStageScale)x on this device",
+                            NSUnderlyingErrorKey: error
+                        ]
+                    )
+                }
                 let firstOutputWidth = Int((Float(currentWidth) * firstStageScale).rounded())
                 let firstOutputHeight = Int((Float(currentHeight) * firstStageScale).rounded())
                 let pool1 = makePool(width: firstOutputWidth, height: firstOutputHeight, from: config1.destinationPixelBufferAttributes)
