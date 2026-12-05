@@ -76,9 +76,6 @@ extension VTPlayerViewModel {
             scoped.stopAccessingSecurityScopedResource()
             self.securityScopedURL = nil
         }
-        audioSyncTask?.cancel()
-        audioSyncTask = nil
-        audioSyncLatency = 0
         pipelineRestartAnchorPTS = nil
         lastRenderedPTS = .zero
         clearProcessedFrameCache()

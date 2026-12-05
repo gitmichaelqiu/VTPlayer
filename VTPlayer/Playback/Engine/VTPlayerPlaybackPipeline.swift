@@ -169,7 +169,6 @@ extension VTPlayerViewModel {
             lastRenderedPTS = .zero
             resetPresentationClock(at: 0)
         }
-        audioSyncLatency = 0
         fps = 0
         presentedFramesCount = 0
         #if os(macOS)
@@ -1466,33 +1465,6 @@ extension VTPlayerViewModel {
         startDisplayLinkIfNeeded()
         #endif
 
-        audioSyncTask?.cancel()
-        audioSyncTask = Task {
-            let myGen = gen
-            while !Task.isCancelled {
-                guard myGen == self.playbackGeneration else { break }
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                guard !self.isPaused, let audioTime = self.enhancedAudioPlayer?.currentTime else { continue }
-                guard !self.isBuffering else { continue }
-                let currentSecs = CMTimeGetSeconds(audioTime)
-                let lastSecs = CMTimeGetSeconds(self.lastRenderedPTS)
-                let latency = currentSecs - lastSecs
-                // Keep the audio clock independent from the processed-frame
-                // queue. Pausing AVPlayer here can deadlock playback when a
-                // restart or a slow FI/SR frame leaves fewer than two frames
-                // buffered; the display consumer already performs PTS-aware
-                // pacing and late-frame dropping.
-                self.isBuffering = false
-
-                // Record desync for diagnostics without interrupting audio.
-                if latency.isFinite && abs(latency) > self.audioSyncLatencyThreshold {
-                    self.audioSyncLatency = latency
-                } else {
-                    self.audioSyncLatency = 0
-                }
-
-            }
-        }
     }
 
 }

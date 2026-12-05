@@ -423,9 +423,6 @@ extension VTPlayerViewModel {
         }
         #endif
 
-        audioSyncTask?.cancel()
-        audioSyncTask = nil
-        audioSyncLatency = 0
         pipelineRestartAnchorPTS = nil
         isInitializingPipeline = false
         presentedFramesCount = 0

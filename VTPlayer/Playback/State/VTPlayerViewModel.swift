@@ -1008,8 +1008,6 @@ final class VTPlayerViewModel {
         return max(playerSeconds, presentationClockAnchorPTS + elapsed * playbackSpeed)
     }
 
-    var audioSyncLatency: Double = 0
-    var audioSyncTask: Task<Void, Never>?
     @ObservationIgnored var enhancedAudioPlayer: EnhancedAudioPlayer?
 
     func retryAfterQualityModelDownload(generation: UInt64) {
@@ -1030,8 +1028,6 @@ final class VTPlayerViewModel {
             }
         }
     }
-    let audioSyncLatencyThreshold: Double = 0.1
-    
     let renderer: VTMetalRenderer
     let modelManager = VTModelManager()
     var activeCoordinator: VTFrameProcessorCoordinator?
